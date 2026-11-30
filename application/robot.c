@@ -1,14 +1,12 @@
 #include "bsp_init.h"
+#include "main.h"
 #include "robot.h"
 #include "robot_def.h"
 
 #include "chassis.h"
-#include "gimbal.h"
-#include "shoot.h"
-#include "robot_cmd.h"
 #include "serial_cmd.h"
 #include "test/zdt_motor_test.h"
-#include "arm_control.h"
+#include "arm/arm_control.h"
 
 #define ZDT_MOTOR_TEST_MODE 0
 

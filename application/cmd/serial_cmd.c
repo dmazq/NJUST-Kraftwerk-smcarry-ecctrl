@@ -4,6 +4,7 @@
 #include "robot_def.h"
 #include "buzzer.h"
 #include "display/tjc_screen.h"
+#include "music/one_last_kiss.h"
 #include "usart.h"
 
 #define SERIAL_CMD_UART_HANDLE (&huart7)
@@ -18,7 +19,6 @@
 #define SERIAL_CMD_BUTTON_A_MASK 0x01U
 #define SERIAL_CMD_BUTTON_B_MASK 0x02U
 #define SERIAL_CMD_BUTTON_Y_MASK 0x10U
-#define SERIAL_CMD_SCREEN_POWER_ON_DELAY_MS 1000U
 
 static const uint8_t screen_text_0[] = {
     0xB9U, 0xF6U, 0xC4U, 0xBEU, 0xB3U, 0xF5U, 0xBAU, 0xC5U, 0xBBU, 0xFAU,
@@ -42,47 +42,6 @@ static const ScreenText_s screen_texts[] = {
     {screen_text_2, sizeof(screen_text_2)},
 };
 
-/* Monophonic upper-voice reduction of the user-provided MIDI at 130 BPM. */
-static const BuzzerNote_s one_last_kiss[] = {
-    { 415U, 346U }, { 415U, 346U }, { 415U, 346U }, { 415U, 346U },
-    { 415U, 231U }, { 415U, 231U }, { 415U, 346U }, { 415U, 346U },
-    { 415U, 346U }, { 415U, 346U }, { 415U, 231U }, { 415U, 231U },
-    { 466U, 346U }, { 466U, 346U }, { 466U, 346U }, { 466U, 346U },
-    { 466U, 231U }, { 466U, 231U }, { 466U, 346U }, { 466U, 346U },
-    { 466U, 231U }, { 494U, 72U },  { 466U, 43U },  { 370U, 115U },
-    { 622U, 231U }, { 740U, 115U }, { 622U, 231U }, { 740U, 115U },
-    { 622U, 231U }, { 740U, 115U }, { 622U, 231U }, { 740U, 115U },
-    { 622U, 346U }, { 415U, 346U }, { 415U, 231U }, { 494U, 231U },
-    { 622U, 346U }, { 622U, 346U }, { 622U, 346U }, { 622U, 346U },
-    { 622U, 231U }, { 622U, 231U }, { 622U, 346U }, { 622U, 346U },
-    { 622U, 346U }, { 622U, 346U }, { 622U, 231U }, { 622U, 231U },
-    { 554U, 346U }, { 554U, 346U }, { 554U, 346U }, { 740U, 346U },
-    { 740U, 231U }, { 740U, 1385U }, { 0U, 692U },  { 740U, 115U },
-    { 831U, 115U }, { 831U, 115U }, { 831U, 115U }, { 831U, 115U },
-    { 622U, 115U }, { 415U, 115U }, { 554U, 115U }, { 622U, 115U },
-    { 554U, 346U }, { 415U, 231U }, { 415U, 231U }, { 831U, 231U },
-    { 831U, 115U }, { 831U, 115U }, { 831U, 115U }, { 622U, 115U },
-    { 415U, 115U }, { 554U, 115U }, { 622U, 115U }, { 554U, 346U },
-    { 494U, 231U }, { 415U, 231U }, { 740U, 115U }, { 831U, 115U },
-    { 831U, 115U }, { 831U, 115U }, { 831U, 115U }, { 622U, 115U },
-    { 415U, 115U }, { 554U, 115U }, { 622U, 115U }, { 554U, 346U },
-    { 415U, 231U }, { 494U, 231U }, { 831U, 231U }, { 831U, 115U },
-    { 831U, 115U }, { 831U, 115U }, { 622U, 115U }, { 370U, 115U },
-    { 554U, 115U }, { 622U, 115U }, { 554U, 346U }, { 554U, 231U },
-    { 370U, 231U }, { 740U, 115U }, { 831U, 115U }, { 831U, 115U },
-    { 831U, 115U }, { 831U, 115U }, { 622U, 115U }, { 622U, 115U },
-    { 554U, 115U }, { 622U, 115U }, { 554U, 346U }, { 415U, 231U },
-    { 494U, 115U }, { 494U, 115U }, { 740U, 115U }, { 831U, 115U },
-    { 831U, 115U }, { 831U, 115U }, { 831U, 115U }, { 622U, 115U },
-    { 622U, 115U }, { 554U, 115U }, { 622U, 115U }, { 554U, 346U },
-    { 494U, 231U }, { 415U, 231U }, { 740U, 115U }, { 831U, 115U },
-    { 831U, 115U }, { 831U, 115U }, { 831U, 115U }, { 0U, 115U },
-    { 622U, 115U }, { 554U, 115U }, { 622U, 115U }, { 554U, 341U },
-    { 415U, 236U }, { 415U, 231U }, { 622U, 231U }, { 554U, 115U },
-    { 370U, 341U }, { 370U, 346U }, { 370U, 346U }, { 370U, 231U },
-    { 370U, 231U },
-};
-
 static const SerialRemoteData_s *remote_data;
 static Publisher_t *chassis_cmd_pub;
 static Publisher_t *arm_cmd_pub;
@@ -93,11 +52,10 @@ static uint8_t last_button_b;
 static uint8_t last_button_y;
 static uint8_t screen_text_index;
 static uint8_t screen_text_pending;
-static uint32_t screen_ready_time_ms;
 
 static void UpdateScreenText(void)
 {
-    if (!screen_text_pending || HAL_GetTick() < screen_ready_time_ms)
+    if (!screen_text_pending)
         return;
 
     const ScreenText_s *text = &screen_texts[screen_text_index];
@@ -180,7 +138,6 @@ void SerialCMDInit(void)
     last_button_y = 0U;
     screen_text_index = 0U;
     screen_text_pending = 0U;
-    screen_ready_time_ms = HAL_GetTick() + SERIAL_CMD_SCREEN_POWER_ON_DELAY_MS;
 }
 
 void SerialCMDTask(void)
@@ -216,8 +173,7 @@ void SerialCMDTask(void)
             if (BuzzerIsPlaying())
                 BuzzerStop();
             else
-                BuzzerPlay(one_last_kiss,
-                           sizeof(one_last_kiss) / sizeof(one_last_kiss[0]), false);
+                BuzzerPlay(ONE_LAST_KISS_NOTES, ONE_LAST_KISS_NOTE_COUNT, false);
         }
         last_button_y = button_y;
         arm_cmd.remote_online = 1U;

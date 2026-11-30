@@ -1,7 +1,7 @@
 #ifndef TJC_SCREEN_H
 #define TJC_SCREEN_H
 
-#include "bsp_usart.h"
+#include "main.h"
 #include <stdbool.h>
 #include <stdint.h>
 

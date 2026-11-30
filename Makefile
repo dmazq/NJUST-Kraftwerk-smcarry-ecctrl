@@ -114,7 +114,6 @@ modules/key/key.c \
 application/gimbal/gimbal.c \
 application/test/zdt_motor_test.c \
 application/chassis/chassis.c \
-application/shoot/shoot.c \
 application/cmd/robot_cmd.c \
 application/robot.c \
 Core/Src/main.c \
@@ -209,7 +208,6 @@ C_INCLUDES =  \
 -IMiddlewares/Third_Party/SEGGER/RTT \
 -IMiddlewares/Third_Party/SEGGER/Config \
 -Iapplication/chassis \
--Iapplication/shoot \
 -Iapplication/gimbal \
 -Iapplication/cmd \
 -Iapplication/test \

@@ -12,9 +12,7 @@
 #ifndef ROBOT_DEF_H
 #define ROBOT_DEF_H
 
-#include "master_process.h"
 #include "stdint.h"
-#include "mpu6500.h"
 
 
 #pragma pack(1) // 压缩结构体,取消字节对齐,下面的数据都可能被传输
