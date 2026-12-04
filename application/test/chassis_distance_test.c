@@ -1,0 +1,838 @@
+#include "chassis_distance_test.h"
+#include "chassis.h"
+#include "message_center.h"
+#include "robot_def.h"
+#include "step_motor.h"
+#include "mpu6500.h"
+#include "SEGGER_RTT.h"
+#include <stdbool.h>
+#include <math.h>
+
+#define TEST_WHEEL_RADIUS_CM 4.0f
+#define TEST_POSITION_TO_CM \
+    (2.0f * 3.14159265358979323846f * TEST_WHEEL_RADIUS_CM / \
+     (float)ZDT_EMM_POSITION_UNITS_PER_REV)
+#define TEST_COMMAND_PULSES_PER_CM \
+    ((float)ZDT_X42_COMMAND_PULSES_PER_REV / \
+     (2.0f * 3.14159265358979323846f * TEST_WHEEL_RADIUS_CM))
+#define TEST_WHEEL_TOLERANCE_UNITS 2200
+#define TEST_MAX_COMPONENT_RPM 120.0f
+#define TEST_DISTANCE_KP_RPM_PER_CM 6.0f
+#define TEST_POSITION_TOLERANCE_CM 0.30f
+#define TEST_PROFILE_ACCEL_CM_S2 30.0f
+#define TEST_WHEEL_CM_PER_RPM_S \
+    (2.0f * 3.14159265358979323846f * TEST_WHEEL_RADIUS_CM / 60.0f)
+#define TEST_YAW_KP_RPM_PER_DEG 2.6066f
+#define TEST_YAW_KI_RPM_PER_DEG_S 0.0f
+#define TEST_YAW_KD_RPM_PER_RAD_S 0.05878f
+#define TEST_YAW_D_LPF_CUTOFF_HZ 4.5f
+#define TEST_YAW_INTEGRAL_LIMIT_RPM 6.1f
+#define TEST_MAX_YAW_CORRECTION_RPM 50.0f
+#define TEST_YAW_TOLERANCE_DEG 0.80f
+#define TEST_DISTANCE_ACCELERATION 80U
+#define TEST_RAD_TO_DEG 57.295779513f
+#define TEST_YAW_DRIFT_FILTER_ALPHA 0.0025f
+#define TEST_YAW_DRIFT_MAX_STILL_GYRO_RAD_S 0.02f
+#define TEST_FEEDBACK_TIMEOUT_MS 250U
+#define TEST_SYNC_BRAKE_TIME_MS 40U
+#define TEST_SETTLE_TIME_MS 200U
+#define TEST_RTT_LINE_SIZE 48U
+
+enum
+{
+    TEST_WHEEL_LF = 0,
+    TEST_WHEEL_RF,
+    TEST_WHEEL_LB,
+    TEST_WHEEL_RB,
+};
+
+volatile float chassis_test_target_x_cm;
+volatile float chassis_test_target_y_cm;
+volatile uint32_t chassis_test_command_seq;
+volatile ChassisDistanceTestState_e chassis_test_state;
+volatile float chassis_test_measured_x_cm;
+volatile float chassis_test_measured_y_cm;
+volatile float chassis_test_error_x_cm;
+volatile float chassis_test_error_y_cm;
+volatile float chassis_test_target_yaw_deg;
+volatile float chassis_test_actual_yaw_deg;
+volatile float chassis_test_yaw_rate_raw_rad_s;
+volatile float chassis_test_yaw_rate_filtered_rad_s;
+volatile float chassis_test_yaw_correction_rpm;
+
+static Publisher_t *chassis_test_pub;
+static uint32_t handled_command_seq;
+static int32_t start_position[CHASSIS_WHEEL_COUNT];
+static int32_t target_delta_units[CHASSIS_WHEEL_COUNT];
+static uint32_t last_feedback_count[CHASSIS_WHEEL_COUNT];
+static uint32_t wheel_feedback_time_ms[CHASSIS_WHEEL_COUNT];
+static uint32_t settle_start_time_ms;
+static char rtt_line[TEST_RTT_LINE_SIZE];
+static uint8_t rtt_line_length;
+static float test_max_component_rpm;
+static attitude_t *imu_data;
+static bool imu_stream_enabled;
+static uint32_t imu_last_print_time_ms;
+static bool distance_speed_control_active;
+static float move_start_yaw_deg;
+static float move_yaw_error_deg;
+static float move_yaw_integral_rpm;
+static float move_yaw_rate_filtered_rad_s;
+static uint32_t move_yaw_update_time_ms;
+static uint32_t move_start_time_ms;
+static float yaw_drift_rate_dps;
+static float move_yaw_drift_rate_dps;
+static float profile_path_length_cm;
+static float profile_unit_x;
+static float profile_unit_y;
+static float profile_position_cm;
+static float profile_velocity_cm_s;
+static float profile_max_velocity_cm_s;
+static bool profile_complete;
+
+static void PrintTestStatus(void);
+static void PrintWheelDeltas(void);
+
+static int32_t RoundToInt32(float value)
+{
+    return (int32_t)(value >= 0.0f ? value + 0.5f : value - 0.5f);
+}
+
+static int32_t PositionDelta(int32_t current, int32_t start)
+{
+    return (int32_t)((uint32_t)current - (uint32_t)start);
+}
+
+static float AbsFloat(float value)
+{
+    return value >= 0.0f ? value : -value;
+}
+
+static float ClampFloat(float value, float limit)
+{
+    if (value > limit)
+        return limit;
+    if (value < -limit)
+        return -limit;
+    return value;
+}
+
+static void PublishChassisCommand(float vx, float vy, float wz)
+{
+    Chassis_Ctrl_Cmd_s command = {
+        .chassis_mode = (vx == 0.0f && vy == 0.0f && wz == 0.0f) ?
+                            CHASSIS_STOP : CHASSIS_MOVE,
+        .vx = vx,
+        .vy = vy,
+        .wz = wz,
+    };
+    PubPushMessage(chassis_test_pub, &command);
+}
+
+static bool FeedbackIsReady(void)
+{
+    for (uint8_t i = 0U; i < CHASSIS_WHEEL_COUNT; ++i)
+    {
+        if (chassis_wheel_feedback_count[i] == 0U)
+            return false;
+    }
+    return true;
+}
+
+static void StartMove(uint32_t now)
+{
+    if (!FeedbackIsReady())
+    {
+        chassis_test_state = CHASSIS_DISTANCE_TEST_FEEDBACK_LOST;
+        PublishChassisCommand(0.0f, 0.0f, 0.0f);
+        return;
+    }
+    if (imu_data == NULL)
+    {
+        chassis_test_state = CHASSIS_DISTANCE_TEST_FEEDBACK_LOST;
+        SEGGER_RTT_WriteString(0U, "ERR: IMU not initialized\r\n");
+        return;
+    }
+
+    for (uint8_t i = 0U; i < CHASSIS_WHEEL_COUNT; ++i)
+    {
+        start_position[i] = chassis_wheel_position_units[i];
+        last_feedback_count[i] = chassis_wheel_feedback_count[i];
+        wheel_feedback_time_ms[i] = now;
+    }
+    chassis_test_measured_x_cm = 0.0f;
+    chassis_test_measured_y_cm = 0.0f;
+    chassis_test_error_x_cm = chassis_test_target_x_cm;
+    chassis_test_error_y_cm = chassis_test_target_y_cm;
+    move_start_yaw_deg = imu_data->YawTotalAngle;
+    chassis_test_target_yaw_deg = move_start_yaw_deg;
+    chassis_test_actual_yaw_deg = move_start_yaw_deg;
+    move_yaw_error_deg = 0.0f;
+    move_yaw_integral_rpm = 0.0f;
+    move_yaw_update_time_ms = now;
+    move_start_time_ms = now;
+    move_yaw_drift_rate_dps = yaw_drift_rate_dps;
+    move_yaw_rate_filtered_rad_s =
+        imu_data->Gyro[2] - move_yaw_drift_rate_dps / TEST_RAD_TO_DEG;
+    chassis_test_yaw_rate_raw_rad_s = move_yaw_rate_filtered_rad_s;
+    chassis_test_yaw_rate_filtered_rad_s = move_yaw_rate_filtered_rad_s;
+    chassis_test_yaw_correction_rpm = 0.0f;
+
+    if (ChassisPositionMoveIsActive())
+        ChassisCancelPositionMove();
+    float x = chassis_test_target_x_cm;
+    float y = chassis_test_target_y_cm;
+    profile_path_length_cm = sqrtf(x * x + y * y);
+    if (profile_path_length_cm <= TEST_POSITION_TOLERANCE_CM)
+    {
+        chassis_test_state = CHASSIS_DISTANCE_TEST_DONE;
+        return;
+    }
+    profile_unit_x = x / profile_path_length_cm;
+    profile_unit_y = y / profile_path_length_cm;
+    profile_position_cm = 0.0f;
+    profile_velocity_cm_s = 0.0f;
+    float wheel_factor = AbsFloat(profile_unit_x + profile_unit_y);
+    if (AbsFloat(profile_unit_x - profile_unit_y) > wheel_factor)
+        wheel_factor = AbsFloat(profile_unit_x - profile_unit_y);
+    if (wheel_factor < 1.0f)
+        wheel_factor = 1.0f;
+    profile_max_velocity_cm_s = test_max_component_rpm *
+                                TEST_WHEEL_CM_PER_RPM_S / wheel_factor;
+    profile_complete = false;
+    float wheel_distance_cm[CHASSIS_WHEEL_COUNT] = {
+        x + y, x - y, x - y, x + y,
+    };
+    int32_t wheel_pulses[CHASSIS_WHEEL_COUNT];
+    for (uint8_t i = 0U; i < CHASSIS_WHEEL_COUNT; ++i)
+    {
+        wheel_pulses[i] = RoundToInt32(wheel_distance_cm[i] *
+                                       TEST_COMMAND_PULSES_PER_CM);
+        target_delta_units[i] = RoundToInt32(
+            (float)wheel_pulses[i] * (float)ZDT_EMM_POSITION_UNITS_PER_REV /
+            (float)ZDT_X42_COMMAND_PULSES_PER_REV);
+    }
+    ChassisSetSpeedAcceleration(TEST_DISTANCE_ACCELERATION);
+    distance_speed_control_active = true;
+    chassis_test_state = CHASSIS_DISTANCE_TEST_RUNNING;
+}
+
+static void StartWheelTurns(uint32_t now, float turns)
+{
+    if (!FeedbackIsReady())
+    {
+        chassis_test_state = CHASSIS_DISTANCE_TEST_FEEDBACK_LOST;
+        SEGGER_RTT_WriteString(0U, "ERR: wheel feedback not ready\r\n");
+        return;
+    }
+    distance_speed_control_active = false;
+    ChassisSetSpeedAcceleration(245U);
+    PublishChassisCommand(0.0f, 0.0f, 0.0f);
+    if (ChassisPositionMoveIsActive())
+        ChassisCancelPositionMove();
+
+    int32_t pulses = RoundToInt32(turns *
+                                  (float)ZDT_X42_COMMAND_PULSES_PER_REV);
+    if (pulses == 0)
+    {
+        chassis_test_state = CHASSIS_DISTANCE_TEST_DONE;
+        return;
+    }
+    int32_t wheel_pulses[CHASSIS_WHEEL_COUNT];
+    int32_t target_units = RoundToInt32(
+        (float)pulses * (float)ZDT_EMM_POSITION_UNITS_PER_REV /
+        (float)ZDT_X42_COMMAND_PULSES_PER_REV);
+    for (uint8_t i = 0U; i < CHASSIS_WHEEL_COUNT; ++i)
+    {
+        start_position[i] = chassis_wheel_position_units[i];
+        last_feedback_count[i] = chassis_wheel_feedback_count[i];
+        wheel_feedback_time_ms[i] = now;
+        wheel_pulses[i] = pulses;
+        target_delta_units[i] = target_units;
+    }
+    chassis_test_target_x_cm = turns * 2.0f * 3.14159265358979323846f *
+                               TEST_WHEEL_RADIUS_CM;
+    chassis_test_target_y_cm = 0.0f;
+    chassis_test_measured_x_cm = 0.0f;
+    chassis_test_measured_y_cm = 0.0f;
+
+    if (!ChassisStartRelativeWheelMove(wheel_pulses,
+                                       (uint16_t)test_max_component_rpm, 245U))
+    {
+        chassis_test_state = CHASSIS_DISTANCE_TEST_FEEDBACK_LOST;
+        SEGGER_RTT_WriteString(0U, "ERR: wheel turn command failed\r\n");
+        return;
+    }
+    chassis_test_state = CHASSIS_DISTANCE_TEST_RUNNING;
+}
+
+static bool FeedbackIsFresh(uint32_t now)
+{
+    bool all_fresh = true;
+    for (uint8_t i = 0U; i < CHASSIS_WHEEL_COUNT; ++i)
+    {
+        uint32_t count = chassis_wheel_feedback_count[i];
+        if (count != last_feedback_count[i])
+        {
+            last_feedback_count[i] = count;
+            wheel_feedback_time_ms[i] = now;
+        }
+        if (now - wheel_feedback_time_ms[i] > TEST_FEEDBACK_TIMEOUT_MS)
+            all_fresh = false;
+    }
+    return all_fresh;
+}
+
+static void PrintFeedbackTimeout(uint32_t now)
+{
+    SEGGER_RTT_WriteString(0U, "ERR: wheel feedback timeout, stopped");
+    for (uint8_t i = 0U; i < CHASSIS_WHEEL_COUNT; ++i)
+    {
+        uint32_t age = now - wheel_feedback_time_ms[i];
+        if (age <= TEST_FEEDBACK_TIMEOUT_MS)
+            continue;
+        SEGGER_RTT_printf(0U, " wheel%u(age=%ums,count=%u)",
+                          (unsigned)(i + 1U), (unsigned)age,
+                          (unsigned)chassis_wheel_feedback_count[i]);
+    }
+    SEGGER_RTT_WriteString(0U, "\r\n");
+}
+
+static void UpdateMeasuredPosition(void)
+{
+    float lf = (float)PositionDelta(chassis_wheel_position_units[TEST_WHEEL_LF],
+                                    start_position[TEST_WHEEL_LF]) * TEST_POSITION_TO_CM;
+    float rf = -(float)PositionDelta(chassis_wheel_position_units[TEST_WHEEL_RF],
+                                     start_position[TEST_WHEEL_RF]) * TEST_POSITION_TO_CM;
+    float lb = (float)PositionDelta(chassis_wheel_position_units[TEST_WHEEL_LB],
+                                    start_position[TEST_WHEEL_LB]) * TEST_POSITION_TO_CM;
+    float rb = -(float)PositionDelta(chassis_wheel_position_units[TEST_WHEEL_RB],
+                                     start_position[TEST_WHEEL_RB]) * TEST_POSITION_TO_CM;
+
+    chassis_test_measured_x_cm =
+        (lf + rf + lb + rb) * 0.25f;
+    chassis_test_measured_y_cm =
+        (lf - rf - lb + rb) * 0.25f;
+    chassis_test_error_x_cm = chassis_test_target_x_cm - chassis_test_measured_x_cm;
+    chassis_test_error_y_cm = chassis_test_target_y_cm - chassis_test_measured_y_cm;
+}
+
+static bool DistanceTargetReached(void)
+{
+    return profile_complete &&
+           AbsFloat(chassis_test_error_x_cm) <= TEST_POSITION_TOLERANCE_CM &&
+           AbsFloat(chassis_test_error_y_cm) <= TEST_POSITION_TOLERANCE_CM &&
+           AbsFloat(move_yaw_error_deg) <= TEST_YAW_TOLERANCE_DEG;
+}
+
+static void RunDistanceSpeedControl(uint32_t now)
+{
+    float elapsed = (float)(now - move_start_time_ms) * 0.001f;
+    float expected_yaw = move_start_yaw_deg +
+                         move_yaw_drift_rate_dps * elapsed;
+    chassis_test_target_yaw_deg = expected_yaw;
+    chassis_test_actual_yaw_deg = imu_data->YawTotalAngle;
+    move_yaw_error_deg = chassis_test_actual_yaw_deg -
+                         chassis_test_target_yaw_deg;
+    float dt = (float)(now - move_yaw_update_time_ms) * 0.001f;
+    move_yaw_update_time_ms = now;
+    if (dt > 0.0f && dt <= 0.05f)
+    {
+        move_yaw_integral_rpm += move_yaw_error_deg *
+                                 TEST_YAW_KI_RPM_PER_DEG_S * dt;
+        move_yaw_integral_rpm = ClampFloat(move_yaw_integral_rpm,
+                                           TEST_YAW_INTEGRAL_LIMIT_RPM);
+    }
+
+    float corrected_gyro_z = imu_data->Gyro[2] -
+                             move_yaw_drift_rate_dps / TEST_RAD_TO_DEG;
+    chassis_test_yaw_rate_raw_rad_s = corrected_gyro_z;
+    if (dt > 0.0f && dt <= 0.05f)
+    {
+        const float rc = 1.0f /
+                         (2.0f * 3.14159265358979323846f *
+                          TEST_YAW_D_LPF_CUTOFF_HZ);
+        float alpha = dt / (rc + dt);
+        move_yaw_rate_filtered_rad_s +=
+            alpha * (corrected_gyro_z - move_yaw_rate_filtered_rad_s);
+    }
+    else
+        move_yaw_rate_filtered_rad_s = corrected_gyro_z;
+    chassis_test_yaw_rate_filtered_rad_s =
+        move_yaw_rate_filtered_rad_s;
+    float wz = move_yaw_error_deg * TEST_YAW_KP_RPM_PER_DEG +
+               move_yaw_integral_rpm +
+               move_yaw_rate_filtered_rad_s * TEST_YAW_KD_RPM_PER_RAD_S;
+    wz = ClampFloat(wz, TEST_MAX_YAW_CORRECTION_RPM);
+    chassis_test_yaw_correction_rpm = wz;
+
+    if (chassis_test_state == CHASSIS_DISTANCE_TEST_SETTLING)
+    {
+        uint32_t settle_elapsed_ms = now - settle_start_time_ms;
+        if (settle_elapsed_ms < TEST_SYNC_BRAKE_TIME_MS)
+            PublishChassisCommand(0.0f, 0.0f, 0.0f);
+        else
+            PublishChassisCommand(0.0f, 0.0f, wz);
+
+        if (settle_elapsed_ms < TEST_SETTLE_TIME_MS)
+            return;
+        if (DistanceTargetReached())
+        {
+            PublishChassisCommand(0.0f, 0.0f, 0.0f);
+            distance_speed_control_active = false;
+            ChassisSetSpeedAcceleration(245U);
+            chassis_test_state = CHASSIS_DISTANCE_TEST_DONE;
+            SEGGER_RTT_WriteString(0U, "move done: ");
+            PrintTestStatus();
+            PrintWheelDeltas();
+            return;
+        }
+        chassis_test_state = CHASSIS_DISTANCE_TEST_RUNNING;
+    }
+
+    if (!profile_complete && dt > 0.0f && dt <= 0.05f)
+    {
+        float remaining = profile_path_length_cm - profile_position_cm;
+        float braking_distance = profile_velocity_cm_s * profile_velocity_cm_s /
+                                 (2.0f * TEST_PROFILE_ACCEL_CM_S2);
+        float old_velocity = profile_velocity_cm_s;
+        if (braking_distance >= remaining)
+        {
+            profile_velocity_cm_s -= TEST_PROFILE_ACCEL_CM_S2 * dt;
+            if (profile_velocity_cm_s < 0.0f)
+                profile_velocity_cm_s = 0.0f;
+        }
+        else
+        {
+            profile_velocity_cm_s += TEST_PROFILE_ACCEL_CM_S2 * dt;
+            if (profile_velocity_cm_s > profile_max_velocity_cm_s)
+                profile_velocity_cm_s = profile_max_velocity_cm_s;
+        }
+        profile_position_cm += 0.5f *
+                               (old_velocity + profile_velocity_cm_s) * dt;
+        if (profile_position_cm >= profile_path_length_cm)
+        {
+            profile_position_cm = profile_path_length_cm;
+            profile_velocity_cm_s = 0.0f;
+            profile_complete = true;
+        }
+    }
+
+    if (DistanceTargetReached())
+    {
+        PublishChassisCommand(0.0f, 0.0f, 0.0f);
+        chassis_test_state = CHASSIS_DISTANCE_TEST_SETTLING;
+        settle_start_time_ms = now;
+        return;
+    }
+
+    float desired_x = profile_unit_x * profile_position_cm;
+    float desired_y = profile_unit_y * profile_position_cm;
+    float feedforward_rpm = profile_velocity_cm_s / TEST_WHEEL_CM_PER_RPM_S;
+    float vx = profile_unit_x * feedforward_rpm +
+               (desired_x - chassis_test_measured_x_cm) *
+                   TEST_DISTANCE_KP_RPM_PER_CM;
+    float vy = profile_unit_y * feedforward_rpm +
+               (desired_y - chassis_test_measured_y_cm) *
+                   TEST_DISTANCE_KP_RPM_PER_CM;
+
+    float translation_max = AbsFloat(vx + vy);
+    if (AbsFloat(vx - vy) > translation_max)
+        translation_max = AbsFloat(vx - vy);
+    if (translation_max > test_max_component_rpm)
+    {
+        float scale = test_max_component_rpm / translation_max;
+        vx *= scale;
+        vy *= scale;
+    }
+
+    PublishChassisCommand(vx, vy, wz);
+}
+
+static bool AllWheelsReachedTarget(void)
+{
+    const int8_t feedback_sign[CHASSIS_WHEEL_COUNT] = {1, -1, 1, -1};
+    for (uint8_t i = 0U; i < CHASSIS_WHEEL_COUNT; ++i)
+    {
+        int32_t delta = PositionDelta(chassis_wheel_position_units[i],
+                                      start_position[i]);
+        delta *= feedback_sign[i];
+        int32_t error = target_delta_units[i] - delta;
+        if (error > TEST_WHEEL_TOLERANCE_UNITS ||
+            error < -TEST_WHEEL_TOLERANCE_UNITS)
+            return false;
+    }
+    return true;
+}
+
+static void PrintWheelDeltas(void)
+{
+    const int8_t feedback_sign[CHASSIS_WHEEL_COUNT] = {1, -1, 1, -1};
+    SEGGER_RTT_WriteString(0U, "wheel_units=(");
+    for (uint8_t i = 0U; i < CHASSIS_WHEEL_COUNT; ++i)
+    {
+        int32_t delta = PositionDelta(chassis_wheel_position_units[i],
+                                      start_position[i]);
+        delta *= feedback_sign[i];
+        SEGGER_RTT_printf(0U, "%d", (int)delta);
+        SEGGER_RTT_WriteString(0U,
+                               i + 1U < CHASSIS_WHEEL_COUNT ? ", " : ")\r\n");
+    }
+}
+
+static void RTTPrintCentimeters(float value)
+{
+    int32_t scaled = (int32_t)(value * 100.0f);
+    if (scaled < 0)
+    {
+        SEGGER_RTT_PutChar(0U, '-');
+        scaled = -scaled;
+    }
+    SEGGER_RTT_printf(0U, "%d.%02d", (int)(scaled / 100), (int)(scaled % 100));
+}
+
+static void PrintIMUData(void)
+{
+    if (imu_data == NULL)
+    {
+        SEGGER_RTT_WriteString(0U, "ERR: IMU not initialized\r\n");
+        return;
+    }
+    SEGGER_RTT_WriteString(0U, "imu gyro=(");
+    RTTPrintCentimeters(imu_data->Gyro[0]);
+    SEGGER_RTT_WriteString(0U, ", ");
+    RTTPrintCentimeters(imu_data->Gyro[1]);
+    SEGGER_RTT_WriteString(0U, ", ");
+    RTTPrintCentimeters(imu_data->Gyro[2]);
+    SEGGER_RTT_WriteString(0U, ")rad/s accel=(");
+    RTTPrintCentimeters(imu_data->Accel[0]);
+    SEGGER_RTT_WriteString(0U, ", ");
+    RTTPrintCentimeters(imu_data->Accel[1]);
+    SEGGER_RTT_WriteString(0U, ", ");
+    RTTPrintCentimeters(imu_data->Accel[2]);
+    SEGGER_RTT_WriteString(0U, ")m/s2 rpy=(");
+    RTTPrintCentimeters(imu_data->Roll);
+    SEGGER_RTT_WriteString(0U, ", ");
+    RTTPrintCentimeters(imu_data->Pitch);
+    SEGGER_RTT_WriteString(0U, ", ");
+    RTTPrintCentimeters(imu_data->Yaw);
+    SEGGER_RTT_WriteString(0U, ")deg yaw_total=");
+    RTTPrintCentimeters(imu_data->YawTotalAngle);
+    SEGGER_RTT_WriteString(0U, "deg\r\n");
+}
+
+static bool ParseNextNumber(const char **cursor, float *value)
+{
+    const char *text = *cursor;
+    while (*text != '\0' &&
+           !(*text == '+' || *text == '-' || *text == '.' ||
+             (*text >= '0' && *text <= '9')))
+        ++text;
+    if (*text == '\0')
+        return false;
+
+    float sign = 1.0f;
+    if (*text == '+' || *text == '-')
+    {
+        if (*text++ == '-')
+            sign = -1.0f;
+    }
+
+    float result = 0.0f;
+    bool has_digit = false;
+    while (*text >= '0' && *text <= '9')
+    {
+        result = result * 10.0f + (float)(*text++ - '0');
+        has_digit = true;
+    }
+    if (*text == '.')
+    {
+        float place = 0.1f;
+        ++text;
+        while (*text >= '0' && *text <= '9')
+        {
+            result += (float)(*text++ - '0') * place;
+            place *= 0.1f;
+            has_digit = true;
+        }
+    }
+    if (!has_digit)
+        return false;
+
+    *cursor = text;
+    *value = sign * result;
+    return true;
+}
+
+static void PrintTestStatus(void)
+{
+    SEGGER_RTT_printf(0U, "state=%u target=(", (unsigned)chassis_test_state);
+    RTTPrintCentimeters(chassis_test_target_x_cm);
+    SEGGER_RTT_WriteString(0U, ", ");
+    RTTPrintCentimeters(chassis_test_target_y_cm);
+    SEGGER_RTT_WriteString(0U, ")cm measured=(");
+    RTTPrintCentimeters(chassis_test_measured_x_cm);
+    SEGGER_RTT_WriteString(0U, ", ");
+    RTTPrintCentimeters(chassis_test_measured_y_cm);
+    SEGGER_RTT_WriteString(0U, ")cm speed=");
+    RTTPrintCentimeters(test_max_component_rpm);
+    float current_yaw = imu_data != NULL ? imu_data->YawTotalAngle : 0.0f;
+    SEGGER_RTT_WriteString(0U, "rpm yaw=(");
+    RTTPrintCentimeters(move_start_yaw_deg);
+    SEGGER_RTT_WriteString(0U, " -> ");
+    RTTPrintCentimeters(current_yaw);
+    SEGGER_RTT_WriteString(0U, ")deg error=");
+    RTTPrintCentimeters(move_yaw_error_deg);
+    SEGGER_RTT_WriteString(0U, "deg drift=");
+    RTTPrintCentimeters(move_yaw_drift_rate_dps);
+    SEGGER_RTT_WriteString(0U, "deg/s profile=(");
+    RTTPrintCentimeters(profile_position_cm);
+    SEGGER_RTT_WriteString(0U, "/");
+    RTTPrintCentimeters(profile_path_length_cm);
+    SEGGER_RTT_WriteString(0U, "cm, ");
+    RTTPrintCentimeters(profile_velocity_cm_s);
+    SEGGER_RTT_WriteString(0U, "cm/s)\r\n");
+}
+
+static void HandleRTTCommand(char *line)
+{
+    if (line[0] == 'i' || line[0] == 'I')
+    {
+        if (line[3] == ' ' &&
+            (line[4] == 'o' || line[4] == 'O') &&
+            (line[5] == 'n' || line[5] == 'N'))
+        {
+            imu_stream_enabled = true;
+            SEGGER_RTT_WriteString(0U, "IMU stream on (10 Hz)\r\n");
+        }
+        else if (line[3] == ' ' &&
+                 (line[4] == 'o' || line[4] == 'O') &&
+                 (line[5] == 'f' || line[5] == 'F'))
+        {
+            imu_stream_enabled = false;
+            SEGGER_RTT_WriteString(0U, "IMU stream off\r\n");
+        }
+        else
+            PrintIMUData();
+        return;
+    }
+    if ((line[0] == 'h' || line[0] == 'H') &&
+        (line[1] == 'e' || line[1] == 'E'))
+    {
+        SEGGER_RTT_WriteString(0U, "move <x_cm> <y_cm> | wheels <turns> | speed <rpm> | stop | status | imu [on|off]\r\n");
+        return;
+    }
+    if (line[0] == 'w' || line[0] == 'W')
+    {
+        const char *cursor = line;
+        float turns;
+        if (!ParseNextNumber(&cursor, &turns) || turns < -10.0f || turns > 10.0f)
+        {
+            SEGGER_RTT_WriteString(0U, "ERR: wheels range is -10..10 turns\r\n");
+            return;
+        }
+        StartWheelTurns(HAL_GetTick(), turns);
+        SEGGER_RTT_WriteString(0U, "wheel turn accepted\r\n");
+        return;
+    }
+    if ((line[0] == 's' || line[0] == 'S') &&
+        (line[1] == 'p' || line[1] == 'P'))
+    {
+        const char *cursor = line;
+        float rpm;
+        if (!ParseNextNumber(&cursor, &rpm) || rpm < 10.0f || rpm > 120.0f)
+        {
+            SEGGER_RTT_WriteString(0U, "ERR: speed range is 10..120 rpm\r\n");
+            return;
+        }
+        test_max_component_rpm = rpm;
+        SEGGER_RTT_WriteString(0U, "speed set to ");
+        RTTPrintCentimeters(rpm);
+        SEGGER_RTT_WriteString(0U, " rpm\r\n");
+        return;
+    }
+    if ((line[0] == 's' || line[0] == 'S') &&
+        (line[1] == 't' || line[1] == 'T'))
+    {
+        if (line[2] == 'a' || line[2] == 'A')
+        {
+            PrintTestStatus();
+            return;
+        }
+        distance_speed_control_active = false;
+        ChassisSetSpeedAcceleration(245U);
+        ChassisCancelPositionMove();
+        PublishChassisCommand(0.0f, 0.0f, 0.0f);
+        chassis_test_state = CHASSIS_DISTANCE_TEST_IDLE;
+        SEGGER_RTT_WriteString(0U, "stop accepted\r\n");
+        return;
+    }
+
+    const char *cursor = line;
+    float x;
+    float y;
+    if (!ParseNextNumber(&cursor, &x))
+    {
+        SEGGER_RTT_WriteString(0U, "ERR: use 'move <x_cm> <y_cm>'\r\n");
+        return;
+    }
+    if (!ParseNextNumber(&cursor, &y))
+    {
+        if (x < -10.0f || x > 10.0f)
+            SEGGER_RTT_WriteString(0U, "ERR: bare wheel turns range is -10..10\r\n");
+        else
+            StartWheelTurns(HAL_GetTick(), x);
+        return;
+    }
+    chassis_test_target_x_cm = x;
+    chassis_test_target_y_cm = y;
+    ++chassis_test_command_seq;
+    SEGGER_RTT_WriteString(0U, "move accepted: x=");
+    RTTPrintCentimeters(x);
+    SEGGER_RTT_WriteString(0U, " y=");
+    RTTPrintCentimeters(y);
+    SEGGER_RTT_WriteString(0U, " cm\r\n");
+}
+
+static void ProcessRTTInput(void)
+{
+    char character;
+    while (SEGGER_RTT_Read(0U, &character, 1U) == 1U)
+    {
+        if (character == '\r' || character == '\n')
+        {
+            if (rtt_line_length > 0U)
+            {
+                rtt_line[rtt_line_length] = '\0';
+                HandleRTTCommand(rtt_line);
+                rtt_line_length = 0U;
+            }
+        }
+        else if ((character == '\b' || character == 0x7FU) && rtt_line_length > 0U)
+            --rtt_line_length;
+        else if (character >= ' ' && character <= '~' &&
+                 rtt_line_length < TEST_RTT_LINE_SIZE - 1U)
+            rtt_line[rtt_line_length++] = character;
+    }
+}
+
+void ChassisDistanceTestInit(void)
+{
+    chassis_test_pub = PubRegister("chassis_cmd", sizeof(Chassis_Ctrl_Cmd_s));
+    chassis_test_target_x_cm = 0.0f;
+    chassis_test_target_y_cm = 0.0f;
+    chassis_test_command_seq = 0U;
+    handled_command_seq = 0U;
+    chassis_test_state = CHASSIS_DISTANCE_TEST_IDLE;
+    chassis_test_measured_x_cm = 0.0f;
+    chassis_test_measured_y_cm = 0.0f;
+    chassis_test_error_x_cm = 0.0f;
+    chassis_test_error_y_cm = 0.0f;
+    uint32_t now = HAL_GetTick();
+    for (uint8_t i = 0U; i < CHASSIS_WHEEL_COUNT; ++i)
+        wheel_feedback_time_ms[i] = now;
+    rtt_line_length = 0U;
+    test_max_component_rpm = TEST_MAX_COMPONENT_RPM;
+    SEGGER_RTT_Init();
+    imu_data = INS_Init();
+    imu_stream_enabled = false;
+    imu_last_print_time_ms = HAL_GetTick();
+    distance_speed_control_active = false;
+    move_start_yaw_deg = 0.0f;
+    chassis_test_target_yaw_deg = 0.0f;
+    chassis_test_actual_yaw_deg =
+        imu_data != NULL ? imu_data->YawTotalAngle : 0.0f;
+    move_yaw_error_deg = 0.0f;
+    move_yaw_integral_rpm = 0.0f;
+    move_yaw_rate_filtered_rad_s = 0.0f;
+    chassis_test_yaw_rate_raw_rad_s = 0.0f;
+    chassis_test_yaw_rate_filtered_rad_s = 0.0f;
+    chassis_test_yaw_correction_rpm = 0.0f;
+    move_yaw_update_time_ms = HAL_GetTick();
+    move_start_time_ms = move_yaw_update_time_ms;
+    yaw_drift_rate_dps = 0.0f;
+    move_yaw_drift_rate_dps = 0.0f;
+    profile_path_length_cm = 0.0f;
+    profile_unit_x = 0.0f;
+    profile_unit_y = 0.0f;
+    profile_position_cm = 0.0f;
+    profile_velocity_cm_s = 0.0f;
+    profile_max_velocity_cm_s = 0.0f;
+    profile_complete = true;
+    SEGGER_RTT_WriteString(0U, "Chassis distance test ready. Type 'help'.\r\n");
+}
+
+void ChassisDistanceTestTask(void)
+{
+    ProcessRTTInput();
+    uint32_t now = HAL_GetTick();
+    if (imu_data != NULL)
+        chassis_test_actual_yaw_deg = imu_data->YawTotalAngle;
+    if (imu_stream_enabled && now - imu_last_print_time_ms >= 100U)
+    {
+        imu_last_print_time_ms = now;
+        PrintIMUData();
+    }
+    if (imu_data != NULL && !distance_speed_control_active &&
+        (chassis_test_state == CHASSIS_DISTANCE_TEST_IDLE ||
+         chassis_test_state == CHASSIS_DISTANCE_TEST_DONE) &&
+        AbsFloat(imu_data->Gyro[2]) <= TEST_YAW_DRIFT_MAX_STILL_GYRO_RAD_S)
+    {
+        float sample_dps = imu_data->Gyro[2] * TEST_RAD_TO_DEG;
+        yaw_drift_rate_dps += TEST_YAW_DRIFT_FILTER_ALPHA *
+                              (sample_dps - yaw_drift_rate_dps);
+    }
+
+    if (chassis_test_command_seq != handled_command_seq)
+    {
+        handled_command_seq = chassis_test_command_seq;
+        StartMove(now);
+    }
+
+    if (chassis_test_state != CHASSIS_DISTANCE_TEST_RUNNING &&
+        chassis_test_state != CHASSIS_DISTANCE_TEST_SETTLING)
+        return;
+
+    if (!FeedbackIsFresh(now))
+    {
+        chassis_test_state = CHASSIS_DISTANCE_TEST_FEEDBACK_LOST;
+        distance_speed_control_active = false;
+        ChassisSetSpeedAcceleration(245U);
+        ChassisCancelPositionMove();
+        PublishChassisCommand(0.0f, 0.0f, 0.0f);
+        PrintFeedbackTimeout(now);
+        return;
+    }
+
+    UpdateMeasuredPosition();
+    if (distance_speed_control_active)
+    {
+        RunDistanceSpeedControl(now);
+        return;
+    }
+
+    if (chassis_test_state == CHASSIS_DISTANCE_TEST_SETTLING)
+    {
+        if (now - settle_start_time_ms < TEST_SETTLE_TIME_MS)
+            return;
+
+        if (AllWheelsReachedTarget())
+        {
+            ChassisCancelPositionMove();
+            chassis_test_state = CHASSIS_DISTANCE_TEST_DONE;
+            SEGGER_RTT_WriteString(0U, "move done: ");
+            PrintTestStatus();
+            PrintWheelDeltas();
+            return;
+        }
+        chassis_test_state = CHASSIS_DISTANCE_TEST_RUNNING;
+        return;
+    }
+
+    if (AllWheelsReachedTarget())
+    {
+        chassis_test_state = CHASSIS_DISTANCE_TEST_SETTLING;
+        settle_start_time_ms = now;
+        return;
+    }
+}

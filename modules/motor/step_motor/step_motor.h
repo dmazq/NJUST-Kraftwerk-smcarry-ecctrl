@@ -6,7 +6,9 @@
 #include <stdint.h>
 
 #define ZDT_X42_MAX_RPM 5000U
-#define ZDT_X42_PULSES_PER_REV 3200U
+#define ZDT_X42_COMMAND_PULSES_PER_REV 3200U
+#define ZDT_EMM_POSITION_UNITS_PER_REV 65536U
+#define ZDT_REPORT_REALTIME_POSITION 0x36U
 
 typedef enum
 {
@@ -30,6 +32,7 @@ typedef struct
     uint8_t last_command;
     uint8_t last_status;
     uint32_t rx_count;
+    uint32_t position_rx_count;
 } ZDTMotorMeasure_s;
 
 typedef struct
@@ -52,6 +55,8 @@ bool ZDTMotorSetPosition(ZDTMotorInstance *motor, int32_t pulses, uint16_t rpm,
                          uint8_t acceleration, bool absolute, bool sync);
 bool ZDTMotorRequestSpeed(ZDTMotorInstance *motor);
 bool ZDTMotorRequestPosition(ZDTMotorInstance *motor);
+bool ZDTMotorStartTimedReport(ZDTMotorInstance *motor, uint8_t information_code,
+                              uint16_t interval_ms);
 bool ZDTMotorSyncStart(ZDTMotorInstance *motor);
 
 #endif

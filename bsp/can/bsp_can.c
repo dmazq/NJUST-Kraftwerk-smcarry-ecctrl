@@ -51,7 +51,11 @@ static void CANAddFilter(CANInstance *_instance)
     CAN_FilterTypeDef can_filter_conf = {0};
     can_filter_conf.FilterMode = CAN_FILTERMODE_IDMASK;
     can_filter_conf.FilterScale = CAN_FILTERSCALE_32BIT;
-    can_filter_conf.FilterFIFOAssignment = (_instance->rx_id & 1U) ? CAN_RX_FIFO0 : CAN_RX_FIFO1;
+    /* ZDT extended IDs encode the address in bits [15:8]. Using bit 0
+       routed every ZDT frame to FIFO1, so balance them by address instead. */
+    uint32_t fifo_key = _instance->id_type == CAN_ID_EXT ?
+                            (_instance->rx_id >> 8U) : _instance->rx_id;
+    can_filter_conf.FilterFIFOAssignment = (fifo_key & 1U) ? CAN_RX_FIFO0 : CAN_RX_FIFO1;
     can_filter_conf.SlaveStartFilterBank = 14; // 从第14个过滤器开始配置从机过滤器(在STM32的BxCAN控制器中CAN2是CAN1的从机)
     can_filter_conf.FilterBank = (*filter_idx)++;
     can_filter_conf.FilterIdHigh = (uint16_t)(filter_id >> 16U);
@@ -139,8 +143,8 @@ uint8_t CANTransmit(CANInstance *_instance,uint8_t timeout)
         }
     }
     // tx_mailbox会保存实际填入了这一帧消息的邮箱,但是知道是哪个邮箱发的似乎也没啥用
-    HAL_CAN_AddTxMessage(_instance->can_handle, &_instance->txconf, _instance->tx_buff, &_instance->tx_mailbox);
-    return 1; // 发送成功
+    return HAL_CAN_AddTxMessage(_instance->can_handle, &_instance->txconf,
+                                _instance->tx_buff, &_instance->tx_mailbox) == HAL_OK;
 }
 
 void CANSetDLC(CANInstance *_instance, uint8_t length)
