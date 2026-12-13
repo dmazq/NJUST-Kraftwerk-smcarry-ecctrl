@@ -121,7 +121,8 @@ void SerialCMDInit(void)
 {
     buzzer_init();
     TJCScreenInit(&huart6);
-    remote_data = SerialRemoteInit(SERIAL_CMD_UART_HANDLE);
+    /* UART7 is now the USB-to-TTL text terminal used by the chassis test. */
+    remote_data = NULL;
     chassis_cmd_pub = PubRegister("chassis_cmd", sizeof(Chassis_Ctrl_Cmd_s));
     arm_cmd_pub = PubRegister("arm_cmd", sizeof(Arm_Ctrl_Cmd_s));
     chassis_cmd.chassis_mode = CHASSIS_STOP;
@@ -142,7 +143,7 @@ void SerialCMDInit(void)
 
 void SerialCMDTask(void)
 {
-    if (SerialRemoteIsOnline())
+    if (remote_data != NULL && SerialRemoteIsOnline())
     {
         chassis_cmd.vx = MapAxis(remote_data->left_y, SERIAL_CMD_MAX_TRANSLATION_RPM,
                                  SERIAL_CMD_FORWARD_SIGN);

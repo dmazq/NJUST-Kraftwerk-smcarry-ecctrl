@@ -161,6 +161,11 @@ attitude_t *INS_Init(void)
 	return (attitude_t *)&INS.Gyro;
 }
 
+const float *INS_GetMotionAccelBody(void)
+{
+    return INS.MotionAccel_b;
+}
+
 /**
 	* @brief  get the offset data of MPU6500
   * @param  

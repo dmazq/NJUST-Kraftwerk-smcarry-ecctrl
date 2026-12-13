@@ -27,6 +27,11 @@ extern volatile float chassis_test_actual_yaw_deg;
 extern volatile float chassis_test_yaw_rate_raw_rad_s;
 extern volatile float chassis_test_yaw_rate_filtered_rad_s;
 extern volatile float chassis_test_yaw_correction_rpm;
+extern volatile float chassis_test_forward_linear_accel_mps2;
+extern volatile float chassis_test_forward_accel_bias_mps2;
+extern volatile float chassis_test_forward_velocity_cm_s;
+extern volatile float chassis_test_forward_velocity_correction_rpm;
+extern volatile float chassis_test_forward_velocity_correction_plot_rpm;
 
 void ChassisDistanceTestInit(void);
 void ChassisDistanceTestTask(void);

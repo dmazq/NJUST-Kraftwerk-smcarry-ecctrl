@@ -5,10 +5,16 @@
 #include "step_motor.h"
 #include "mpu6500.h"
 #include "SEGGER_RTT.h"
+#include "bsp_usart.h"
+#include "usart.h"
 #include <stdbool.h>
 #include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
 
 #define TEST_WHEEL_RADIUS_CM 4.0f
+#define TEST_LATERAL_DISTANCE_SCALE 0.90f
 #define TEST_POSITION_TO_CM \
     (2.0f * 3.14159265358979323846f * TEST_WHEEL_RADIUS_CM / \
      (float)ZDT_EMM_POSITION_UNITS_PER_REV)
@@ -22,10 +28,14 @@
 #define TEST_PROFILE_ACCEL_CM_S2 30.0f
 #define TEST_WHEEL_CM_PER_RPM_S \
     (2.0f * 3.14159265358979323846f * TEST_WHEEL_RADIUS_CM / 60.0f)
-#define TEST_YAW_KP_RPM_PER_DEG 2.6066f
-#define TEST_YAW_KI_RPM_PER_DEG_S 0.0f
-#define TEST_YAW_KD_RPM_PER_RAD_S 0.05878f
-#define TEST_YAW_D_LPF_CUTOFF_HZ 4.5f
+#define TEST_YAW_LONGITUDINAL_KP_RPM_PER_DEG 2.6066f
+#define TEST_YAW_LONGITUDINAL_KI_RPM_PER_DEG_S 0.0f
+#define TEST_YAW_LONGITUDINAL_KD_RPM_PER_RAD_S 0.05878f
+#define TEST_YAW_LONGITUDINAL_D_LPF_CUTOFF_HZ 4.5f
+#define TEST_YAW_LATERAL_KP_RPM_PER_DEG 2.5066f
+#define TEST_YAW_LATERAL_KI_RPM_PER_DEG_S 0.04f
+#define TEST_YAW_LATERAL_KD_RPM_PER_RAD_S 2.95478f
+#define TEST_YAW_LATERAL_D_LPF_CUTOFF_HZ 4.5f
 #define TEST_YAW_INTEGRAL_LIMIT_RPM 6.1f
 #define TEST_MAX_YAW_CORRECTION_RPM 50.0f
 #define TEST_YAW_TOLERANCE_DEG 0.80f
@@ -36,7 +46,20 @@
 #define TEST_FEEDBACK_TIMEOUT_MS 250U
 #define TEST_SYNC_BRAKE_TIME_MS 40U
 #define TEST_SETTLE_TIME_MS 200U
+#define TEST_FORWARD_VELOCITY_KP_RPM_PER_CM_S 1.00f
+#define TEST_FORWARD_VELOCITY_MAX_RPM 150.0f
+#define TEST_FORWARD_COMP_MIN_PROFILE_SPEED_CM_S 8.0f
+#define TEST_FORWARD_VELOCITY_LEAK_TIME_S 0.75f
+#define TEST_FORWARD_VELOCITY_TRUST_LIMIT_CM_S 40.0f
+#define TEST_FORWARD_COMP_RELEASE_TIME_S 0.015f
+#define TEST_FORWARD_VELOCITY_KF_Q 0.02f
+#define TEST_FORWARD_BIAS_KF_Q 0.0005f
+#define TEST_FORWARD_ZUPT_KF_R 0.0004f
+#define TEST_FORWARD_ZUPT_ACCEL_MAX_MPS2 0.50f
 #define TEST_RTT_LINE_SIZE 48U
+#define TEST_UART_RX_DMA_SIZE 64U
+#define TEST_UART_FIFO_SIZE 128U
+#define TEST_OUTPUT_BUFFER_SIZE 128U
 
 enum
 {
@@ -59,6 +82,11 @@ volatile float chassis_test_actual_yaw_deg;
 volatile float chassis_test_yaw_rate_raw_rad_s;
 volatile float chassis_test_yaw_rate_filtered_rad_s;
 volatile float chassis_test_yaw_correction_rpm;
+volatile float chassis_test_forward_linear_accel_mps2;
+volatile float chassis_test_forward_accel_bias_mps2;
+volatile float chassis_test_forward_velocity_cm_s;
+volatile float chassis_test_forward_velocity_correction_rpm;
+volatile float chassis_test_forward_velocity_correction_plot_rpm;
 
 static Publisher_t *chassis_test_pub;
 static uint32_t handled_command_seq;
@@ -82,6 +110,7 @@ static uint32_t move_yaw_update_time_ms;
 static uint32_t move_start_time_ms;
 static float yaw_drift_rate_dps;
 static float move_yaw_drift_rate_dps;
+static float move_lateral_weight;
 static float profile_path_length_cm;
 static float profile_unit_x;
 static float profile_unit_y;
@@ -89,9 +118,71 @@ static float profile_position_cm;
 static float profile_velocity_cm_s;
 static float profile_max_velocity_cm_s;
 static bool profile_complete;
+static bool profile_decelerating;
+static const float *motion_accel_body;
+static float forward_velocity_mps;
+static float forward_accel_bias_mps2;
+static float forward_velocity_kf_p00;
+static float forward_velocity_kf_p01;
+static float forward_velocity_kf_p10;
+static float forward_velocity_kf_p11;
+static uint32_t forward_velocity_update_time_ms;
+static USARTInstance *test_terminal_uart;
+static volatile uint16_t test_uart_fifo_head;
+static volatile uint16_t test_uart_fifo_tail;
+static uint8_t test_uart_fifo[TEST_UART_FIFO_SIZE];
 
 static void PrintTestStatus(void);
 static void PrintWheelDeltas(void);
+
+static void TestWriteString(const char *text)
+{
+    SEGGER_RTT_WriteString(0U, text);
+    if (test_terminal_uart != NULL)
+        USARTSend(test_terminal_uart, (uint8_t *)text,
+                  (uint16_t)strlen(text), USART_TRANSFER_BLOCKING);
+}
+
+static void TestPrintf(const char *format, ...)
+{
+    char buffer[TEST_OUTPUT_BUFFER_SIZE];
+    va_list args;
+    va_start(args, format);
+    int length = vsnprintf(buffer, sizeof(buffer), format, args);
+    va_end(args);
+    if (length <= 0)
+        return;
+    if (length >= (int)sizeof(buffer))
+        length = (int)sizeof(buffer) - 1;
+    buffer[length] = '\0';
+    TestWriteString(buffer);
+}
+
+static void TestPutChar(char character)
+{
+    char text[2] = {character, '\0'};
+    TestWriteString(text);
+}
+
+#define SEGGER_RTT_WriteString(index, text) TestWriteString(text)
+#define SEGGER_RTT_printf(index, format, ...) TestPrintf(format, __VA_ARGS__)
+#define SEGGER_RTT_PutChar(index, character) TestPutChar(character)
+
+static void TestTerminalRxCallback(void)
+{
+    if (test_terminal_uart == NULL)
+        return;
+
+    for (uint16_t i = 0U; i < test_terminal_uart->recv_data_len; ++i)
+    {
+        uint16_t next_head =
+            (uint16_t)((test_uart_fifo_head + 1U) % TEST_UART_FIFO_SIZE);
+        if (next_head == test_uart_fifo_tail)
+            break;
+        test_uart_fifo[test_uart_fifo_head] = test_terminal_uart->recv_buff[i];
+        test_uart_fifo_head = next_head;
+    }
+}
 
 static int32_t RoundToInt32(float value)
 {
@@ -115,6 +206,73 @@ static float ClampFloat(float value, float limit)
     if (value < -limit)
         return -limit;
     return value;
+}
+
+static void UpdateForwardVelocityEstimator(uint32_t now)
+{
+    if (motion_accel_body == NULL || imu_data == NULL)
+        return;
+
+    float dt = (float)(now - forward_velocity_update_time_ms) * 0.001f;
+    forward_velocity_update_time_ms = now;
+    if (dt <= 0.0f || dt > 0.05f)
+        return;
+
+    float accel = motion_accel_body[1];
+    chassis_test_forward_linear_accel_mps2 = accel;
+
+    forward_velocity_mps += (accel - forward_accel_bias_mps2) * dt;
+    float velocity_leak = dt / (TEST_FORWARD_VELOCITY_LEAK_TIME_S + dt);
+    forward_velocity_mps *= 1.0f - velocity_leak;
+    forward_velocity_mps = ClampFloat(
+        forward_velocity_mps,
+        TEST_FORWARD_VELOCITY_TRUST_LIMIT_CM_S * 0.01f);
+
+    float p00 = forward_velocity_kf_p00;
+    float p01 = forward_velocity_kf_p01;
+    float p10 = forward_velocity_kf_p10;
+    float p11 = forward_velocity_kf_p11;
+    forward_velocity_kf_p00 = p00 - dt * (p01 + p10) +
+                              dt * dt * p11 +
+                              TEST_FORWARD_VELOCITY_KF_Q * dt;
+    forward_velocity_kf_p01 = p01 - dt * p11;
+    forward_velocity_kf_p10 = p10 - dt * p11;
+    forward_velocity_kf_p11 = p11 + TEST_FORWARD_BIAS_KF_Q * dt;
+
+    bool zero_velocity_update =
+        !distance_speed_control_active &&
+        (chassis_test_state == CHASSIS_DISTANCE_TEST_IDLE ||
+         chassis_test_state == CHASSIS_DISTANCE_TEST_DONE) &&
+        AbsFloat(accel) <= TEST_FORWARD_ZUPT_ACCEL_MAX_MPS2;
+    if (zero_velocity_update)
+    {
+        float innovation_covariance = forward_velocity_kf_p00 +
+                                      TEST_FORWARD_ZUPT_KF_R;
+        float k0 = forward_velocity_kf_p00 / innovation_covariance;
+        float k1 = forward_velocity_kf_p10 / innovation_covariance;
+        float innovation = -forward_velocity_mps;
+        forward_velocity_mps += k0 * innovation;
+        forward_accel_bias_mps2 += k1 * innovation;
+        forward_accel_bias_mps2 =
+            ClampFloat(forward_accel_bias_mps2, 1.0f);
+
+        p00 = forward_velocity_kf_p00;
+        p01 = forward_velocity_kf_p01;
+        p10 = forward_velocity_kf_p10;
+        p11 = forward_velocity_kf_p11;
+        forward_velocity_kf_p00 = (1.0f - k0) * p00;
+        forward_velocity_kf_p01 = (1.0f - k0) * p01;
+        forward_velocity_kf_p10 = p10 - k1 * p00;
+        forward_velocity_kf_p11 = p11 - k1 * p01;
+    }
+
+    chassis_test_forward_accel_bias_mps2 = forward_accel_bias_mps2;
+    chassis_test_forward_velocity_cm_s = forward_velocity_mps * 100.0f;
+    if (!distance_speed_control_active)
+    {
+        chassis_test_forward_velocity_correction_rpm = 0.0f;
+        chassis_test_forward_velocity_correction_plot_rpm = 0.0f;
+    }
 }
 
 static void PublishChassisCommand(float vx, float vy, float wz)
@@ -177,6 +335,13 @@ static void StartMove(uint32_t now)
     chassis_test_yaw_rate_raw_rad_s = move_yaw_rate_filtered_rad_s;
     chassis_test_yaw_rate_filtered_rad_s = move_yaw_rate_filtered_rad_s;
     chassis_test_yaw_correction_rpm = 0.0f;
+    forward_velocity_mps = 0.0f;
+    forward_velocity_kf_p00 = 0.0025f;
+    forward_velocity_kf_p01 = 0.0f;
+    forward_velocity_kf_p10 = 0.0f;
+    chassis_test_forward_velocity_cm_s = 0.0f;
+    chassis_test_forward_velocity_correction_rpm = 0.0f;
+    chassis_test_forward_velocity_correction_plot_rpm = 0.0f;
 
     if (ChassisPositionMoveIsActive())
         ChassisCancelPositionMove();
@@ -190,6 +355,7 @@ static void StartMove(uint32_t now)
     }
     profile_unit_x = x / profile_path_length_cm;
     profile_unit_y = y / profile_path_length_cm;
+    move_lateral_weight = AbsFloat(profile_unit_y);
     profile_position_cm = 0.0f;
     profile_velocity_cm_s = 0.0f;
     float wheel_factor = AbsFloat(profile_unit_x + profile_unit_y);
@@ -200,6 +366,7 @@ static void StartMove(uint32_t now)
     profile_max_velocity_cm_s = test_max_component_rpm *
                                 TEST_WHEEL_CM_PER_RPM_S / wheel_factor;
     profile_complete = false;
+    profile_decelerating = false;
     float wheel_distance_cm[CHASSIS_WHEEL_COUNT] = {
         x + y, x - y, x - y, x + y,
     };
@@ -312,7 +479,7 @@ static void UpdateMeasuredPosition(void)
     chassis_test_measured_x_cm =
         (lf + rf + lb + rb) * 0.25f;
     chassis_test_measured_y_cm =
-        (lf - rf - lb + rb) * 0.25f;
+        (lf - rf - lb + rb) * 0.25f * TEST_LATERAL_DISTANCE_SCALE;
     chassis_test_error_x_cm = chassis_test_target_x_cm - chassis_test_measured_x_cm;
     chassis_test_error_y_cm = chassis_test_target_y_cm - chassis_test_measured_y_cm;
 }
@@ -336,10 +503,27 @@ static void RunDistanceSpeedControl(uint32_t now)
                          chassis_test_target_yaw_deg;
     float dt = (float)(now - move_yaw_update_time_ms) * 0.001f;
     move_yaw_update_time_ms = now;
+    float yaw_kp = TEST_YAW_LONGITUDINAL_KP_RPM_PER_DEG +
+                   move_lateral_weight *
+                       (TEST_YAW_LATERAL_KP_RPM_PER_DEG -
+                        TEST_YAW_LONGITUDINAL_KP_RPM_PER_DEG);
+    float yaw_ki = TEST_YAW_LONGITUDINAL_KI_RPM_PER_DEG_S +
+                   move_lateral_weight *
+                       (TEST_YAW_LATERAL_KI_RPM_PER_DEG_S -
+                        TEST_YAW_LONGITUDINAL_KI_RPM_PER_DEG_S);
+    float yaw_kd = TEST_YAW_LONGITUDINAL_KD_RPM_PER_RAD_S +
+                   move_lateral_weight *
+                       (TEST_YAW_LATERAL_KD_RPM_PER_RAD_S -
+                        TEST_YAW_LONGITUDINAL_KD_RPM_PER_RAD_S);
+    float yaw_d_lpf_cutoff_hz =
+        TEST_YAW_LONGITUDINAL_D_LPF_CUTOFF_HZ +
+        move_lateral_weight *
+            (TEST_YAW_LATERAL_D_LPF_CUTOFF_HZ -
+             TEST_YAW_LONGITUDINAL_D_LPF_CUTOFF_HZ);
     if (dt > 0.0f && dt <= 0.05f)
     {
         move_yaw_integral_rpm += move_yaw_error_deg *
-                                 TEST_YAW_KI_RPM_PER_DEG_S * dt;
+                                 yaw_ki * dt;
         move_yaw_integral_rpm = ClampFloat(move_yaw_integral_rpm,
                                            TEST_YAW_INTEGRAL_LIMIT_RPM);
     }
@@ -351,7 +535,7 @@ static void RunDistanceSpeedControl(uint32_t now)
     {
         const float rc = 1.0f /
                          (2.0f * 3.14159265358979323846f *
-                          TEST_YAW_D_LPF_CUTOFF_HZ);
+                          yaw_d_lpf_cutoff_hz);
         float alpha = dt / (rc + dt);
         move_yaw_rate_filtered_rad_s +=
             alpha * (corrected_gyro_z - move_yaw_rate_filtered_rad_s);
@@ -360,9 +544,9 @@ static void RunDistanceSpeedControl(uint32_t now)
         move_yaw_rate_filtered_rad_s = corrected_gyro_z;
     chassis_test_yaw_rate_filtered_rad_s =
         move_yaw_rate_filtered_rad_s;
-    float wz = move_yaw_error_deg * TEST_YAW_KP_RPM_PER_DEG +
+    float wz = move_yaw_error_deg * yaw_kp +
                move_yaw_integral_rpm +
-               move_yaw_rate_filtered_rad_s * TEST_YAW_KD_RPM_PER_RAD_S;
+               move_yaw_rate_filtered_rad_s * yaw_kd;
     wz = ClampFloat(wz, TEST_MAX_YAW_CORRECTION_RPM);
     chassis_test_yaw_correction_rpm = wz;
 
@@ -396,7 +580,8 @@ static void RunDistanceSpeedControl(uint32_t now)
         float braking_distance = profile_velocity_cm_s * profile_velocity_cm_s /
                                  (2.0f * TEST_PROFILE_ACCEL_CM_S2);
         float old_velocity = profile_velocity_cm_s;
-        if (braking_distance >= remaining)
+        profile_decelerating = braking_distance >= remaining;
+        if (profile_decelerating)
         {
             profile_velocity_cm_s -= TEST_PROFILE_ACCEL_CM_S2 * dt;
             if (profile_velocity_cm_s < 0.0f)
@@ -415,6 +600,7 @@ static void RunDistanceSpeedControl(uint32_t now)
             profile_position_cm = profile_path_length_cm;
             profile_velocity_cm_s = 0.0f;
             profile_complete = true;
+            profile_decelerating = true;
         }
     }
 
@@ -432,9 +618,51 @@ static void RunDistanceSpeedControl(uint32_t now)
     float vx = profile_unit_x * feedforward_rpm +
                (desired_x - chassis_test_measured_x_cm) *
                    TEST_DISTANCE_KP_RPM_PER_CM;
-    float vy = profile_unit_y * feedforward_rpm +
-               (desired_y - chassis_test_measured_y_cm) *
-                   TEST_DISTANCE_KP_RPM_PER_CM;
+    float vy = (profile_unit_y * feedforward_rpm +
+                (desired_y - chassis_test_measured_y_cm) *
+                    TEST_DISTANCE_KP_RPM_PER_CM) /
+               TEST_LATERAL_DISTANCE_SCALE;
+
+    float forward_velocity_correction_target_rpm = 0.0f;
+    bool forward_velocity_compensation_enabled =
+        chassis_test_state == CHASSIS_DISTANCE_TEST_RUNNING &&
+        !profile_complete &&
+        !profile_decelerating &&
+        profile_velocity_cm_s >
+            TEST_FORWARD_COMP_MIN_PROFILE_SPEED_CM_S;
+    if (forward_velocity_compensation_enabled)
+    {
+        float forward_velocity_target_cm_s =
+            vx * TEST_WHEEL_CM_PER_RPM_S;
+        float trusted_forward_velocity_cm_s =
+            ClampFloat(chassis_test_forward_velocity_cm_s,
+                       TEST_FORWARD_VELOCITY_TRUST_LIMIT_CM_S);
+        forward_velocity_correction_target_rpm =
+            TEST_FORWARD_VELOCITY_KP_RPM_PER_CM_S *
+            (forward_velocity_target_cm_s -
+             trusted_forward_velocity_cm_s) *
+            move_lateral_weight;
+        forward_velocity_correction_target_rpm =
+            ClampFloat(forward_velocity_correction_target_rpm,
+                       TEST_FORWARD_VELOCITY_MAX_RPM);
+    }
+    float forward_velocity_correction_rpm =
+        forward_velocity_correction_target_rpm;
+    if (!forward_velocity_compensation_enabled && dt > 0.0f && dt <= 0.05f)
+    {
+        float release_alpha =
+            dt / (TEST_FORWARD_COMP_RELEASE_TIME_S + dt);
+        forward_velocity_correction_rpm =
+            chassis_test_forward_velocity_correction_rpm *
+            (1.0f - release_alpha);
+        if (AbsFloat(forward_velocity_correction_rpm) < 0.5f)
+            forward_velocity_correction_rpm = 0.0f;
+    }
+    chassis_test_forward_velocity_correction_rpm =
+        forward_velocity_correction_rpm;
+    chassis_test_forward_velocity_correction_plot_rpm =
+        -forward_velocity_correction_rpm;
+    vx += forward_velocity_correction_rpm;
 
     float translation_max = AbsFloat(vx + vy);
     if (AbsFloat(vx - vy) > translation_max)
@@ -694,26 +922,40 @@ static void HandleRTTCommand(char *line)
     SEGGER_RTT_WriteString(0U, " cm\r\n");
 }
 
-static void ProcessRTTInput(void)
+static void AcceptTerminalCharacter(char character)
+{
+    if (character == '\r' || character == '\n')
+    {
+        if (rtt_line_length > 0U)
+        {
+            rtt_line[rtt_line_length] = '\0';
+            HandleRTTCommand(rtt_line);
+            rtt_line_length = 0U;
+        }
+    }
+    else if ((character == '\b' || character == 0x7FU) && rtt_line_length > 0U)
+        --rtt_line_length;
+    else if (character >= ' ' && character <= '~' &&
+             rtt_line_length < TEST_RTT_LINE_SIZE - 1U)
+        rtt_line[rtt_line_length++] = character;
+}
+
+static void ProcessTerminalInput(void)
 {
     char character;
     while (SEGGER_RTT_Read(0U, &character, 1U) == 1U)
+        AcceptTerminalCharacter(character);
+
+    while (test_uart_fifo_tail != test_uart_fifo_head)
     {
-        if (character == '\r' || character == '\n')
-        {
-            if (rtt_line_length > 0U)
-            {
-                rtt_line[rtt_line_length] = '\0';
-                HandleRTTCommand(rtt_line);
-                rtt_line_length = 0U;
-            }
-        }
-        else if ((character == '\b' || character == 0x7FU) && rtt_line_length > 0U)
-            --rtt_line_length;
-        else if (character >= ' ' && character <= '~' &&
-                 rtt_line_length < TEST_RTT_LINE_SIZE - 1U)
-            rtt_line[rtt_line_length++] = character;
+        character = (char)test_uart_fifo[test_uart_fifo_tail];
+        test_uart_fifo_tail =
+            (uint16_t)((test_uart_fifo_tail + 1U) % TEST_UART_FIFO_SIZE);
+        AcceptTerminalCharacter(character);
     }
+
+    if (test_terminal_uart != NULL && test_terminal_uart->rx_restart_pending)
+        USARTRestartReceive(test_terminal_uart);
 }
 
 void ChassisDistanceTestInit(void)
@@ -734,7 +976,16 @@ void ChassisDistanceTestInit(void)
     rtt_line_length = 0U;
     test_max_component_rpm = TEST_MAX_COMPONENT_RPM;
     SEGGER_RTT_Init();
+    test_uart_fifo_head = 0U;
+    test_uart_fifo_tail = 0U;
+    USART_Init_Config_s terminal_uart_config = {
+        .recv_buff_size = TEST_UART_RX_DMA_SIZE,
+        .usart_handle = &huart7,
+        .module_callback = TestTerminalRxCallback,
+    };
+    test_terminal_uart = USARTRegister(&terminal_uart_config);
     imu_data = INS_Init();
+    motion_accel_body = INS_GetMotionAccelBody();
     imu_stream_enabled = false;
     imu_last_print_time_ms = HAL_GetTick();
     distance_speed_control_active = false;
@@ -752,6 +1003,7 @@ void ChassisDistanceTestInit(void)
     move_start_time_ms = move_yaw_update_time_ms;
     yaw_drift_rate_dps = 0.0f;
     move_yaw_drift_rate_dps = 0.0f;
+    move_lateral_weight = 0.0f;
     profile_path_length_cm = 0.0f;
     profile_unit_x = 0.0f;
     profile_unit_y = 0.0f;
@@ -759,13 +1011,27 @@ void ChassisDistanceTestInit(void)
     profile_velocity_cm_s = 0.0f;
     profile_max_velocity_cm_s = 0.0f;
     profile_complete = true;
+    profile_decelerating = false;
+    forward_velocity_mps = 0.0f;
+    forward_accel_bias_mps2 = 0.0f;
+    forward_velocity_kf_p00 = 0.01f;
+    forward_velocity_kf_p01 = 0.0f;
+    forward_velocity_kf_p10 = 0.0f;
+    forward_velocity_kf_p11 = 0.04f;
+    forward_velocity_update_time_ms = HAL_GetTick();
+    chassis_test_forward_linear_accel_mps2 = 0.0f;
+    chassis_test_forward_accel_bias_mps2 = 0.0f;
+    chassis_test_forward_velocity_cm_s = 0.0f;
+    chassis_test_forward_velocity_correction_rpm = 0.0f;
+    chassis_test_forward_velocity_correction_plot_rpm = 0.0f;
     SEGGER_RTT_WriteString(0U, "Chassis distance test ready. Type 'help'.\r\n");
 }
 
 void ChassisDistanceTestTask(void)
 {
-    ProcessRTTInput();
+    ProcessTerminalInput();
     uint32_t now = HAL_GetTick();
+    UpdateForwardVelocityEstimator(now);
     if (imu_data != NULL)
         chassis_test_actual_yaw_deg = imu_data->YawTotalAngle;
     if (imu_stream_enabled && now - imu_last_print_time_ms >= 100U)

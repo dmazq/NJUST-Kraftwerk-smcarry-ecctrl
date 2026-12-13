@@ -73,6 +73,7 @@ typedef struct
     float Roll;
 } IMU_Param_t;
 attitude_t *INS_Init(void);
+const float *INS_GetMotionAccelBody(void);
 
 void INS_Task(void);
 
