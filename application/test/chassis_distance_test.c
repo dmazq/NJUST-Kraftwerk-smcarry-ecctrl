@@ -1,5 +1,6 @@
 #include "chassis_distance_test.h"
 #include "chassis.h"
+#include "arm/arm_control.h"
 #include "message_center.h"
 #include "robot_def.h"
 #include "step_motor.h"
@@ -102,6 +103,12 @@ static attitude_t *imu_data;
 static bool imu_stream_enabled;
 static uint32_t imu_last_print_time_ms;
 static bool distance_speed_control_active;
+static bool turn_active, turn_settling;
+static uint32_t turn_start_ms, turn_settle_ms, turn_progress_ms;
+static float turn_best_error;
+#define TURN_MAX_RPM 45.0f
+#define TURN_KP_RPM_PER_DEG 1.5f
+#define TURN_KD_RPM_PER_RAD_S 4.0f
 static float move_start_yaw_deg;
 static float move_yaw_error_deg;
 static float move_yaw_integral_rpm;
@@ -450,6 +457,80 @@ static bool FeedbackIsFresh(uint32_t now)
     return all_fresh;
 }
 
+static bool TurnImuReady(void)
+{
+    return imu_data && INS_AttitudeIsFresh(100U) && isfinite(imu_data->YawTotalAngle) && isfinite(imu_data->Gyro[2]);
+}
+
+static void StartTurn(uint32_t now, float clockwise_deg)
+{
+    if (chassis_test_state == CHASSIS_DISTANCE_TEST_RUNNING ||
+        chassis_test_state == CHASSIS_DISTANCE_TEST_SETTLING || ChassisPositionMoveIsActive() ||
+        handled_command_seq != chassis_test_command_seq)
+    {
+        TestWriteString("ERR: chassis busy; stop first\r\n");
+        return;
+    }
+    if (!TurnImuReady() || !FeedbackIsReady() || !FeedbackIsFresh(now))
+    {
+        TestWriteString("ERR: turn requires fresh IMU and wheel feedback\r\n");
+        return;
+    }
+    move_start_yaw_deg = imu_data->YawTotalAngle;
+    // Positive wheel wz is clockwise, opposite to positive IMU yaw.
+    chassis_test_target_yaw_deg = move_start_yaw_deg - clockwise_deg;
+    chassis_test_actual_yaw_deg = move_start_yaw_deg;
+    move_yaw_error_deg = clockwise_deg;
+    turn_best_error = AbsFloat(clockwise_deg);
+    turn_start_ms = turn_progress_ms = now;
+    turn_settling = false;
+    turn_active = true;
+    distance_speed_control_active = false;
+    chassis_test_state = CHASSIS_DISTANCE_TEST_RUNNING;
+    ChassisSetSpeedAcceleration(TEST_DISTANCE_ACCELERATION);
+    TestWriteString("turn accepted\r\n");
+}
+
+static void FinishTurn(bool success, const char *message)
+{
+    turn_active = false;
+    chassis_test_state = success ? CHASSIS_DISTANCE_TEST_DONE : CHASSIS_DISTANCE_TEST_IDLE;
+    ChassisSetSpeedAcceleration(245U);
+    PublishChassisCommand(0.0f, 0.0f, 0.0f);
+    TestWriteString(message);
+}
+
+static void RunTurn(uint32_t now)
+{
+    if (!TurnImuReady() || !FeedbackIsFresh(now))
+    {
+        FinishTurn(false, "ERR: turn feedback lost, stopped\r\n");
+        return;
+    }
+    chassis_test_actual_yaw_deg = imu_data->YawTotalAngle;
+    move_yaw_error_deg = chassis_test_actual_yaw_deg - chassis_test_target_yaw_deg;
+    float error = AbsFloat(move_yaw_error_deg);
+    float rate = imu_data->Gyro[2];
+    if (error < turn_best_error - 0.25f) { turn_best_error = error; turn_progress_ms = now; }
+    if (now - turn_start_ms > 15000U || (error > 2.0f && now - turn_progress_ms > 1500U))
+    {
+        FinishTurn(false, "ERR: turn timeout/no progress, stopped\r\n");
+        return;
+    }
+    if (error <= 1.0f && AbsFloat(rate) <= 0.05f)
+    {
+        if (!turn_settling) turn_settle_ms = now;
+        turn_settling = true;
+        if (now - turn_settle_ms >= 200U) FinishTurn(true, "turn done\r\n");
+        else PublishChassisCommand(0.0f, 0.0f, 0.0f);
+        return;
+    }
+    turn_settling = false;
+    float limit = fminf(test_max_component_rpm, TURN_MAX_RPM);
+    float wz = ClampFloat(TURN_KP_RPM_PER_DEG * move_yaw_error_deg + TURN_KD_RPM_PER_RAD_S * rate, limit);
+    PublishChassisCommand(0.0f, 0.0f, wz);
+}
+
 static void PrintFeedbackTimeout(uint32_t now)
 {
     SEGGER_RTT_WriteString(0U, "ERR: wheel feedback timeout, stopped");
@@ -794,6 +875,13 @@ static bool ParseNextNumber(const char **cursor, float *value)
 
 static void PrintTestStatus(void)
 {
+    if (turn_active)
+    {
+        TestWriteString("turn target_yaw="); RTTPrintCentimeters(chassis_test_target_yaw_deg);
+        TestWriteString(" actual_yaw="); RTTPrintCentimeters(chassis_test_actual_yaw_deg);
+        TestWriteString(" error="); RTTPrintCentimeters(move_yaw_error_deg);
+        TestWriteString(" deg\r\n"); return;
+    }
     SEGGER_RTT_printf(0U, "state=%u target=(", (unsigned)chassis_test_state);
     RTTPrintCentimeters(chassis_test_target_x_cm);
     SEGGER_RTT_WriteString(0U, ", ");
@@ -824,6 +912,53 @@ static void PrintTestStatus(void)
 
 static void HandleRTTCommand(char *line)
 {
+    while (*line == ' ') ++line;
+    size_t len = strlen(line);
+    while (len && line[len - 1U] == ' ') line[--len] = '\0';
+    for (size_t i = 0; i < len; ++i)
+        if (line[i] >= 'A' && line[i] <= 'Z') line[i] += 'a' - 'A';
+    if (strncmp(line, "turn", 4U) == 0)
+    {
+        const char *p = line + 4U;
+        float angle;
+        bool spaced = *p == ' ';
+        while (*p == ' ') ++p;
+        if (!spaced || !(*p == '+' || *p == '-' || *p == '.' || (*p >= '0' && *p <= '9')) ||
+            !ParseNextNumber(&p, &angle) || *p || !(AbsFloat(angle) >= 2.0f && AbsFloat(angle) <= 90.0f))
+            TestWriteString("ERR: turn <degrees>, magnitude 2..90, positive clockwise\r\n");
+        else StartTurn(HAL_GetTick(), angle);
+        return;
+    }
+    if (turn_active && (line[0] == 'w' || strncmp(line, "move", 4U) == 0 ||
+        line[0] == '+' || line[0] == '-' || line[0] == '.' || (line[0] >= '0' && line[0] <= '9')))
+    {
+        TestWriteString("ERR: turn active; stop first\r\n");
+        return;
+    }
+    if (strncmp(line, "arm", 3U) == 0)
+    {
+        const char *reply = "ERR: arm zero | arm yaw <deg> | arm status | arm stop\r\n";
+        if (strcmp(line, "arm zero") == 0) reply = ArmYawZero();
+        else if (strcmp(line, "arm stop") == 0) { ArmYawStop(); reply = "arm yaw stopped\r\n"; }
+        else if (strcmp(line, "arm status") == 0)
+        {
+            SEGGER_RTT_printf(0U, "yaw zero=%u active=%u actual=", arm_yaw_zero_valid, arm_yaw_angle_active);
+            RTTPrintCentimeters(arm_yaw_angle_deg);
+            SEGGER_RTT_WriteString(0U, " target=");
+            RTTPrintCentimeters(arm_yaw_target_deg);
+            reply = " deg\r\n";
+        }
+        else if (strncmp(line, "arm yaw ", 8U) == 0)
+        {
+            const char *p = line + 8U;
+            while (*p == ' ') ++p;
+            float degrees;
+            if ((*p == '+' || *p == '-' || *p == '.' || (*p >= '0' && *p <= '9')) &&
+                ParseNextNumber(&p, &degrees) && *p == '\0') reply = ArmYawTarget(degrees);
+        }
+        SEGGER_RTT_WriteString(0U, reply);
+        return;
+    }
     if (line[0] == 'i' || line[0] == 'I')
     {
         if (line[3] == ' ' &&
@@ -847,7 +982,7 @@ static void HandleRTTCommand(char *line)
     if ((line[0] == 'h' || line[0] == 'H') &&
         (line[1] == 'e' || line[1] == 'E'))
     {
-        SEGGER_RTT_WriteString(0U, "move <x_cm> <y_cm> | wheels <turns> | speed <rpm> | stop | status | imu [on|off]\r\n");
+        SEGGER_RTT_WriteString(0U, "move <x_cm> <y_cm> | turn <deg> | wheels <turns> | speed <rpm> | stop | status | imu [on|off] | arm zero | arm yaw <deg> | arm status | arm stop\r\n");
         return;
     }
     if (line[0] == 'w' || line[0] == 'W')
@@ -887,6 +1022,8 @@ static void HandleRTTCommand(char *line)
             PrintTestStatus();
             return;
         }
+        turn_active = false;
+        handled_command_seq = chassis_test_command_seq;
         distance_speed_control_active = false;
         ChassisSetSpeedAcceleration(245U);
         ChassisCancelPositionMove();
@@ -896,6 +1033,13 @@ static void HandleRTTCommand(char *line)
         return;
     }
 
+    // Keep legacy numeric wheel/move shortcuts, but never treat e.g. "yaw 5" as wheel turns.
+    if (strncmp(line, "move ", 5U) != 0 && !(line[0] >= '0' && line[0] <= '9') &&
+        line[0] != '+' && line[0] != '-' && line[0] != '.')
+    {
+        SEGGER_RTT_WriteString(0U, "ERR: unknown command, type help\r\n");
+        return;
+    }
     const char *cursor = line;
     float x;
     float y;
@@ -1029,6 +1173,9 @@ void ChassisDistanceTestInit(void)
 
 void ChassisDistanceTestTask(void)
 {
+    if (!turn_active && chassis_test_state != CHASSIS_DISTANCE_TEST_RUNNING &&
+        chassis_test_state != CHASSIS_DISTANCE_TEST_SETTLING)
+        (void)FeedbackIsFresh(HAL_GetTick()); // track real feedback age even between commands
     ProcessTerminalInput();
     uint32_t now = HAL_GetTick();
     UpdateForwardVelocityEstimator(now);
@@ -1049,6 +1196,12 @@ void ChassisDistanceTestTask(void)
                               (sample_dps - yaw_drift_rate_dps);
     }
 
+    if (turn_active)
+    {
+        handled_command_seq = chassis_test_command_seq; // do not queue debug moves behind a turn
+        RunTurn(now);
+        return;
+    }
     if (chassis_test_command_seq != handled_command_seq)
     {
         handled_command_seq = chassis_test_command_seq;

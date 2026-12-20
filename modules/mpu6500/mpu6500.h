@@ -75,6 +75,7 @@ typedef struct
 attitude_t *INS_Init(void);
 const float *INS_GetMotionAccelBody(void);
 
+int INS_AttitudeIsFresh(uint32_t max_age_ms);
 void INS_Task(void);
 
 #endif 

@@ -264,13 +264,13 @@ bool ChassisPositionMoveIsActive(void)
 void ChassisInit(void)
 {
     const ZDTMotorInitConfig_s wheel_config[WHEEL_COUNT] = {
-        {.can_handle = &hcan1, .address = 1, .reverse = CHASSIS_LF_REVERSE,
+        {.can_handle = &hcan2, .address = 1, .reverse = CHASSIS_LF_REVERSE,
          .default_acceleration = CHASSIS_MOTOR_ACCELERATION, .tx_timeout_ms = 2},
-        {.can_handle = &hcan1, .address = 2, .reverse = CHASSIS_RF_REVERSE,
+        {.can_handle = &hcan2, .address = 2, .reverse = CHASSIS_RF_REVERSE,
          .default_acceleration = CHASSIS_MOTOR_ACCELERATION, .tx_timeout_ms = 2},
-        {.can_handle = &hcan1, .address = 3, .reverse = CHASSIS_LB_REVERSE,
+        {.can_handle = &hcan2, .address = 3, .reverse = CHASSIS_LB_REVERSE,
          .default_acceleration = CHASSIS_MOTOR_ACCELERATION, .tx_timeout_ms = 2},
-        {.can_handle = &hcan1, .address = 4, .reverse = CHASSIS_RB_REVERSE,
+        {.can_handle = &hcan2, .address = 4, .reverse = CHASSIS_RB_REVERSE,
          .default_acceleration = CHASSIS_MOTOR_ACCELERATION, .tx_timeout_ms = 2},
     };
 

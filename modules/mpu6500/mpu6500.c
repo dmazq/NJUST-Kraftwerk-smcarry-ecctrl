@@ -277,6 +277,14 @@ static void mpu_offset_call(void)
 }
 
 
+static volatile uint32_t ins_attitude_ms;
+static volatile uint8_t ins_attitude_seen;
+int INS_AttitudeIsFresh(uint32_t max_age_ms)
+{
+    uint32_t stamp = ins_attitude_ms;
+    return ins_attitude_seen && HAL_GetTick() - stamp <= max_age_ms;
+}
+
 void INS_Task(void)
 {
 	if(!INS_Init_flag)
@@ -331,6 +339,8 @@ void INS_Task(void)
         INS.Pitch = QEKF_INS.Pitch;
         INS.Roll = QEKF_INS.Roll;
         INS.YawTotalAngle = QEKF_INS.YawTotalAngle;
+        ins_attitude_ms = HAL_GetTick();
+        ins_attitude_seen = 1U;
 
     }
 

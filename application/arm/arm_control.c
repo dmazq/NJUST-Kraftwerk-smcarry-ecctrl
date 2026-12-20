@@ -61,6 +61,60 @@ static int16_t last_z_ref;
 static int16_t last_x_ref;
 static uint8_t last_gripper_closed;
 
+// 1:1 output axis. Commissioning limits, not mechanical end stops.
+#define ARM_YAW_DEG_PER_RAD 57.2957795f
+#define ARM_YAW_TEST_LIMIT_DEG 30.0f
+#define ARM_YAW_POSITION_KP 4.8f
+#define ARM_YAW_POSITION_MAX_RAD_S 0.60f
+#define ARM_YAW_DEADBAND_DEG 0.5f
+// Limited MIT position correction, including while holding (2 deg * 6 Nm/rad ~ 0.21 Nm).
+#define ARM_YAW_HOLD_KP 6.0f
+#define ARM_YAW_CORRECTION_LIMIT_DEG 2.0f
+#define ARM_YAW_SETTLE_SPEED_RAD_S 0.05f
+#define ARM_YAW_SETTLE_MS 200U
+static uint32_t yaw_settle_started_ms;
+static bool yaw_settling;
+static const float yaw_zero_rad = -2.4416f; // DM output position (rad) at mechanical zero
+static uint32_t yaw_move_started_ms;
+static bool yaw_reached;
+static bool yaw_wait_stick_neutral;
+volatile float arm_yaw_angle_deg, arm_yaw_target_deg;
+volatile unsigned arm_yaw_zero_valid, arm_yaw_angle_active;
+
+static bool YawReady(void)
+{
+    return arm_state == ARM_RUNNING && DMMotorIsOnline(yaw_motor, 100U) &&
+           yaw_motor->measure.state == 1U; // DM enabled, no drive fault
+}
+
+void ArmYawStop(void)
+{
+    arm_yaw_angle_active = 0U;
+    yaw_wait_stick_neutral = true;
+}
+
+const char *ArmYawZero(void)
+{
+    return "arm zero fixed at -2.4416 rad; use arm yaw 0 to move there\r\n";
+}
+
+const char *ArmYawTarget(float degrees)
+{
+    if (!(degrees >= -ARM_YAW_TEST_LIMIT_DEG && degrees <= ARM_YAW_TEST_LIMIT_DEG))
+        return "ERR: yaw range -30..30 deg\r\n";
+    if (!YawReady() || !arm_yaw_zero_valid) return "ERR: yaw feedback not ready\r\n";
+    if (arm_cmd.yaw_velocity != 0.0f) return "ERR: center yaw stick first\r\n";
+    float target = yaw_zero_rad + degrees / ARM_YAW_DEG_PER_RAD;
+    if (target >= ARM_YAW_P_MAX || target <= -ARM_YAW_P_MAX)
+        return "ERR: target outside encoder range\r\n";
+    arm_yaw_target_deg = degrees;
+    arm_yaw_angle_active = 1U;
+    yaw_move_started_ms = HAL_GetTick();
+    yaw_settling = false;
+    yaw_reached = false;
+    return "arm yaw accepted\r\n";
+}
+
 static float LimitYawVelocity(float velocity)
 {
     if (velocity > ARM_YAW_VELOCITY_LIMIT)
@@ -85,7 +139,7 @@ static void UpdateStepAxis(ZDTMotorInstance *motor, int8_t direction,
 void ArmControlInit(void)
 {
     const DMMotorInitConfig_s yaw_config = {
-        .can_handle = &hcan1,
+        .can_handle = &hcan2,
         .can_id = ARM_YAW_CAN_ID,
         .master_id = ARM_YAW_MASTER_ID,
         .position_max = ARM_YAW_P_MAX,
@@ -94,14 +148,14 @@ void ArmControlInit(void)
         .tx_timeout_ms = 2U,
     };
     const ZDTMotorInitConfig_s z_config = {
-        .can_handle = &hcan1,
+        .can_handle = &hcan2,
         .address = ARM_Z_CAN_ID,
         .reverse = ARM_Z_REVERSE,
         .default_acceleration = ARM_Z_ACCELERATION,
         .tx_timeout_ms = 2U,
     };
     const ZDTMotorInitConfig_s x_config = {
-        .can_handle = &hcan1,
+        .can_handle = &hcan2,
         .address = ARM_X_CAN_ID,
         .reverse = ARM_X_REVERSE,
         .default_acceleration = ARM_X_ACCELERATION,
@@ -203,7 +257,56 @@ void ArmControlTask(void)
         int8_t z_direction = command_valid ? arm_cmd.z_direction : 0;
         int8_t x_direction = command_valid ? arm_cmd.x_direction : 0;
 
-        DMMotorSetVelocity(yaw_motor, yaw_velocity, ARM_YAW_VELOCITY_KD);
+        if (YawReady()) arm_yaw_zero_valid = 1U;
+        else if (arm_yaw_zero_valid)
+        {
+            ArmYawStop();
+            arm_yaw_zero_valid = 0U; // drive may have reset; never resume an old target
+        }
+        if (arm_yaw_zero_valid)
+            arm_yaw_angle_deg = (yaw_motor->measure.position - yaw_zero_rad) * ARM_YAW_DEG_PER_RAD;
+        if (arm_yaw_angle_active)
+        {
+            float error = arm_yaw_target_deg - arm_yaw_angle_deg;
+            yaw_velocity = error * (ARM_YAW_POSITION_KP / ARM_YAW_DEG_PER_RAD);
+            if (yaw_velocity > ARM_YAW_POSITION_MAX_RAD_S) yaw_velocity = ARM_YAW_POSITION_MAX_RAD_S;
+            if (yaw_velocity < -ARM_YAW_POSITION_MAX_RAD_S) yaw_velocity = -ARM_YAW_POSITION_MAX_RAD_S;
+            bool near = error >= -ARM_YAW_DEADBAND_DEG && error <= ARM_YAW_DEADBAND_DEG;
+            if (near) yaw_velocity = 0.0f; // position correction remains active
+            if (near && yaw_motor->measure.velocity >= -ARM_YAW_SETTLE_SPEED_RAD_S &&
+                yaw_motor->measure.velocity <= ARM_YAW_SETTLE_SPEED_RAD_S)
+            {
+                if (!yaw_settling) yaw_settle_started_ms = now;
+                yaw_settling = true;
+                if (now - yaw_settle_started_ms >= ARM_YAW_SETTLE_MS) yaw_reached = true;
+            }
+            else
+            {
+                if (yaw_reached) yaw_move_started_ms = now;
+                yaw_reached = false;
+                yaw_settling = false;
+            }
+            if (arm_yaw_angle_deg < -ARM_YAW_TEST_LIMIT_DEG - 2.0f ||
+                arm_yaw_angle_deg > ARM_YAW_TEST_LIMIT_DEG + 2.0f ||
+                (!yaw_reached && now - yaw_move_started_ms > 10000U) ||
+                (command_valid && arm_cmd.yaw_velocity != 0.0f))
+                ArmYawStop();
+        }
+        if (yaw_wait_stick_neutral)
+        {
+            yaw_velocity = 0.0f;
+            if (arm_cmd.yaw_velocity == 0.0f) yaw_wait_stick_neutral = false;
+        }
+        if (arm_yaw_angle_active)
+        {
+            float correction = arm_yaw_target_deg - arm_yaw_angle_deg;
+            if (correction > ARM_YAW_CORRECTION_LIMIT_DEG) correction = ARM_YAW_CORRECTION_LIMIT_DEG;
+            if (correction < -ARM_YAW_CORRECTION_LIMIT_DEG) correction = -ARM_YAW_CORRECTION_LIMIT_DEG;
+            float position_ref = yaw_zero_rad + (arm_yaw_angle_deg + correction) / ARM_YAW_DEG_PER_RAD;
+            if (!DMMotorSetMIT(yaw_motor, position_ref, yaw_velocity, ARM_YAW_HOLD_KP,
+                               ARM_YAW_VELOCITY_KD, 0.0f)) ArmYawStop();
+        }
+        else DMMotorSetVelocity(yaw_motor, yaw_velocity, ARM_YAW_VELOCITY_KD);
         UpdateStepAxis(z_motor, z_direction, ARM_Z_SPEED_RPM, &last_z_ref);
         UpdateStepAxis(x_motor, x_direction, ARM_X_SPEED_RPM, &last_x_ref);
         if (arm_cmd.gripper_closed != last_gripper_closed)
