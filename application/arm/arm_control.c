@@ -87,6 +87,166 @@ static bool YawReady(void)
            yaw_motor->measure.state == 1U; // DM enabled, no drive fault
 }
 
+// UART commands are serialized with ArmControlTask by RobotTask.
+// Command pulses and 0x36 feedback counts use different units.
+#define ARM_FEEDBACK_MS 180U
+#define ARM_POLL_MS 25U
+#define ARM_JOG_TIMEOUT_MS 1200U
+#define ARM_JOG_SETTLE_MS 100U
+#define ARM_X_JOG_LIMIT 320
+#define ARM_Z_JOG_LIMIT 800
+
+typedef struct
+{
+    ZDTMotorInstance *motor;
+    uint32_t received, updated_ms;
+    int32_t position;
+} ArmAxis;
+
+static ArmAxis axes[2];
+static ArmAxis *moving;
+static uint32_t poll_ms, jog_ms, stable_ms;
+static int32_t jog_start, jog_delta;
+static unsigned poll_axis;
+static bool settling, serial_closed, stop_pending;
+static const char *jog_state = "idle";
+
+static bool Fresh(const ArmAxis *a, uint32_t now)
+{
+    return a->received && now - a->updated_ms <= ARM_FEEDBACK_MS;
+}
+
+bool ArmJogBusy(void)
+{
+    return moving != NULL;
+}
+
+static void StopJog(const char *reason)
+{
+    if (moving && !ZDTMotorStop(moving->motor, false))
+    {
+        stop_pending = true;
+        jog_state = "stop_retry";
+        return;
+    }
+    stop_pending = false;
+    moving = NULL;
+    jog_state = reason;
+}
+
+const char *ArmStopAll(void)
+{
+    ArmYawStop();
+    StopJog("stopped");
+    return moving ? "ERR: CAN stop retry\r\n" : "arm stop requested\r\n";
+}
+
+static void PollAxes(uint32_t now)
+{
+    for (unsigned i = 0; i < 2; i++)
+    {
+        ArmAxis *a = &axes[i];
+        uint32_t count = a->motor->measure.position_rx_count;
+        if (a->received != count)
+        {
+            a->position = a->motor->measure.position_pulses;
+            a->received = count;
+            a->updated_ms = now;
+        }
+    }
+    if (now - poll_ms >= ARM_POLL_MS)
+    {
+        poll_ms = now;
+        ZDTMotorRequestPosition(axes[poll_axis].motor);
+        poll_axis ^= 1U;
+    }
+
+    if (!moving) return;
+    if (!Fresh(moving, now) || !YawReady() || arm_cmd.remote_online ||
+        now - jog_ms > ARM_JOG_TIMEOUT_MS || stop_pending)
+    {
+        StopJog("aborted");
+        return;
+    }
+    int32_t delta = (int32_t)((uint32_t)moving->position - (uint32_t)jog_start);
+    int64_t error = (int64_t)delta - jog_delta;
+    if ((jog_delta > 0 && (delta < -80 || error > 160)) ||
+        (jog_delta < 0 && (delta > 80 || error < -160)))
+    {
+        StopJog("travel_fault");
+        return;
+    }
+    if (error < -40 || error > 40)
+        settling = false;
+    else if (!settling)
+    {
+        stable_ms = now;
+        settling = true;
+    }
+    else if (now - stable_ms >= ARM_JOG_SETTLE_MS &&
+             now - moving->updated_ms < ARM_POLL_MS * 2U)
+    {
+        moving = NULL;
+        jog_state = "reached";
+    }
+}
+
+static bool ManualReady(void)
+{
+    return YawReady() && !arm_cmd.remote_online && !moving &&
+           (!arm_yaw_angle_active || yaw_reached);
+}
+
+const char *ArmJog(char axis, int pulses)
+{
+    if (axis != 'x' && axis != 'z') return "ERR: axis x or z\r\n";
+    const bool x = axis == 'x';
+    const int limit = x ? ARM_X_JOG_LIMIT : ARM_Z_JOG_LIMIT;
+    if (pulses == 0 || pulses < -limit || pulses > limit)
+        return "ERR: relative pulses x +/-320, z +/-800, nonzero\r\n";
+    ArmAxis *a = &axes[x ? 0 : 1];
+    uint32_t now = HAL_GetTick();
+    if (!ManualReady() || !Fresh(a, now)) return "ERR: arm busy or feedback stale\r\n";
+    int32_t requested = (int32_t)((int64_t)pulses * ZDT_EMM_POSITION_UNITS_PER_REV /
+                                  ZDT_X42_COMMAND_PULSES_PER_REV);
+    jog_delta = a->motor->reverse ? -requested : requested;
+    jog_start = a->position;
+    jog_ms = now;
+    moving = a;
+    settling = false;
+    if (!ZDTMotorSetPosition(a->motor, pulses, x ? 30U : 90U,
+                             a->motor->default_acceleration, false, false))
+    {
+        StopJog("send_failed");
+        return "ERR: jog transmit failed\r\n";
+    }
+    jog_state = "moving";
+    return "arm jog accepted\r\n";
+}
+
+const char *ArmGrip(bool closed)
+{
+    if (!ManualReady()) return "ERR: arm busy or feedback stale\r\n";
+    if (!PWMServoSetAngle(gripper_servo, closed ? ARM_GRIPPER_CLOSED_ANGLE_DEG :
+                                               ARM_GRIPPER_OPEN_ANGLE_DEG))
+        return "ERR: gripper unavailable\r\n";
+    serial_closed = closed;
+    last_gripper_closed = closed;
+    return closed ? "arm grip close commanded\r\n" : "arm grip open commanded\r\n";
+}
+
+void ArmGetStatus(ArmStatus *s)
+{
+    uint32_t now = HAL_GetTick();
+    s->x = axes[0].position;
+    s->z = axes[1].position;
+    s->x_valid = Fresh(&axes[0], now);
+    s->z_valid = Fresh(&axes[1], now);
+    s->grip_closed = last_gripper_closed;
+    s->moving = !moving ? '-' : moving == &axes[0] ? 'x' : 'z';
+    s->result = jog_state;
+}
+
 void ArmYawStop(void)
 {
     arm_yaw_angle_active = 0U;
@@ -103,6 +263,9 @@ const char *ArmYawTarget(float degrees)
     if (!(degrees >= -ARM_YAW_TEST_LIMIT_DEG && degrees <= ARM_YAW_TEST_LIMIT_DEG))
         return "ERR: yaw range -30..30 deg\r\n";
     if (!YawReady() || !arm_yaw_zero_valid) return "ERR: yaw feedback not ready\r\n";
+    if (moving || arm_yaw_angle_deg < -ARM_YAW_TEST_LIMIT_DEG - 2.0f ||
+        arm_yaw_angle_deg > ARM_YAW_TEST_LIMIT_DEG + 2.0f)
+        return "ERR: busy or outside yaw commissioning range\r\n";
     if (arm_cmd.yaw_velocity != 0.0f) return "ERR: center yaw stick first\r\n";
     float target = yaw_zero_rad + degrees / ARM_YAW_DEG_PER_RAD;
     if (target >= ARM_YAW_P_MAX || target <= -ARM_YAW_P_MAX)
@@ -174,6 +337,8 @@ void ArmControlInit(void)
     yaw_motor = DMMotorInit(&yaw_config);
     z_motor = ZDTMotorInit(&z_config);
     x_motor = ZDTMotorInit(&x_config);
+    axes[0].motor = x_motor;
+    axes[1].motor = z_motor;
     gripper_servo = PWMServoInit(&gripper_config);
     arm_cmd_sub = SubRegister("arm_cmd", sizeof(Arm_Ctrl_Cmd_s));
 
@@ -307,14 +472,16 @@ void ArmControlTask(void)
                                ARM_YAW_VELOCITY_KD, 0.0f)) ArmYawStop();
         }
         else DMMotorSetVelocity(yaw_motor, yaw_velocity, ARM_YAW_VELOCITY_KD);
+        PollAxes(now);
         UpdateStepAxis(z_motor, z_direction, ARM_Z_SPEED_RPM, &last_z_ref);
         UpdateStepAxis(x_motor, x_direction, ARM_X_SPEED_RPM, &last_x_ref);
-        if (arm_cmd.gripper_closed != last_gripper_closed)
+        if (command_valid) serial_closed = arm_cmd.gripper_closed;
+        if (serial_closed != last_gripper_closed)
         {
             PWMServoSetAngle(gripper_servo,
-                             arm_cmd.gripper_closed ? ARM_GRIPPER_CLOSED_ANGLE_DEG
+                             serial_closed ? ARM_GRIPPER_CLOSED_ANGLE_DEG
                                                    : ARM_GRIPPER_OPEN_ANGLE_DEG);
-            last_gripper_closed = arm_cmd.gripper_closed;
+            last_gripper_closed = serial_closed;
         }
         break;
     }

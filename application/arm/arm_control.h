@@ -1,6 +1,23 @@
 #ifndef ARM_CONTROL_H
 #define ARM_CONTROL_H
 
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef struct
+{
+    int32_t x, z;
+    bool x_valid, z_valid, grip_closed;
+    char moving;
+    const char *result;
+} ArmStatus;
+
+bool ArmJogBusy(void);
+const char *ArmJog(char axis, int pulses);
+const char *ArmGrip(bool closed);
+const char *ArmStopAll(void);
+void ArmGetStatus(ArmStatus *s);
+
 void ArmControlInit(void);
 void ArmControlTask(void);
 // Terminal yaw commands use a fixed software zero; no drive EEPROM write.

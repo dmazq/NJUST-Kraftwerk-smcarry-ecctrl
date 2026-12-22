@@ -28,11 +28,11 @@ typedef struct
 typedef struct
 {
     int16_t speed_rpm;
-    int32_t position_pulses;
+    volatile int32_t position_pulses;
     uint8_t last_command;
     uint8_t last_status;
     uint32_t rx_count;
-    uint32_t position_rx_count;
+    volatile uint32_t position_rx_count;
 } ZDTMotorMeasure_s;
 
 typedef struct

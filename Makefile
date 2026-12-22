@@ -112,7 +112,14 @@ modules/TFminiPlus/tfminiplus.c \
 modules/power/power.c \
 modules/key/key.c \
 application/gimbal/gimbal.c \
-application/test/zdt_motor_test.c \
+application/test/chassis_distance_test.c \
+application/arm/arm_control.c \
+application/cmd/serial_cmd.c \
+application/music/one_last_kiss.c \
+modules/display/tjc_screen.c \
+modules/motor/dm_motor.c \
+modules/motor/servo_motor/pwm_servo.c \
+modules/remote/serial_remote.c \
 application/chassis/chassis.c \
 application/cmd/robot_cmd.c \
 application/robot.c \
@@ -210,6 +217,9 @@ C_INCLUDES =  \
 -Iapplication/chassis \
 -Iapplication/gimbal \
 -Iapplication/cmd \
+-Iapplication/arm \
+-Iapplication/music \
+-Imodules/display \
 -Iapplication/test \
 -Iapplication \
 -Ibsp/dwt \

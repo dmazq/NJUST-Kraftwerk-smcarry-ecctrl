@@ -910,6 +910,30 @@ static void PrintTestStatus(void)
     SEGGER_RTT_WriteString(0U, "cm/s)\r\n");
 }
 
+static bool ChassisBusy(void)
+{
+    return turn_active || distance_speed_control_active || ChassisPositionMoveIsActive() ||
+           handled_command_seq != chassis_test_command_seq ||
+           chassis_test_state == CHASSIS_DISTANCE_TEST_RUNNING ||
+           chassis_test_state == CHASSIS_DISTANCE_TEST_SETTLING;
+}
+
+static const char *ParseArmJog(const char *line)
+{
+    // No decimal points, trailing tokens or partial numbers.
+    const char *p = line + 6;
+    int sign = 1, pulses = 0;
+    if (*p == '-' || *p == '+') sign = *p++ == '-' ? -1 : 1;
+    if (*p < '0' || *p > '9') return "ERR: expected signed pulses\r\n";
+    while (*p >= '0' && *p <= '9')
+    {
+        pulses = pulses * 10 + (*p++ - '0');
+        if (pulses > 800) return "ERR: jog too large\r\n";
+    }
+    if (*p) return "ERR: unexpected jog suffix\r\n";
+    return ArmJog(line[4], sign * pulses);
+}
+
 static void HandleRTTCommand(char *line)
 {
     while (*line == ' ') ++line;
@@ -917,6 +941,12 @@ static void HandleRTTCommand(char *line)
     while (len && line[len - 1U] == ' ') line[--len] = '\0';
     for (size_t i = 0; i < len; ++i)
         if (line[i] >= 'A' && line[i] <= 'Z') line[i] += 'a' - 'A';
+    if (ArmJogBusy() && strncmp(line, "arm ", 4U) != 0 &&
+        strcmp(line, "stop") != 0 && strcmp(line, "status") != 0 && strcmp(line, "help") != 0)
+    {
+        TestWriteString("ERR: arm moving\r\n");
+        return;
+    }
     if (strncmp(line, "turn", 4U) == 0)
     {
         const char *p = line + 4U;
@@ -937,17 +967,27 @@ static void HandleRTTCommand(char *line)
     }
     if (strncmp(line, "arm", 3U) == 0)
     {
-        const char *reply = "ERR: arm zero | arm yaw <deg> | arm status | arm stop\r\n";
+        const char *reply = "ERR: arm status|stop|zero|yaw <deg>|x <pulses>|z <pulses>|grip open|grip close\r\n";
         if (strcmp(line, "arm zero") == 0) reply = ArmYawZero();
-        else if (strcmp(line, "arm stop") == 0) { ArmYawStop(); reply = "arm yaw stopped\r\n"; }
+        else if (strcmp(line, "arm stop") == 0) reply = ArmStopAll();
         else if (strcmp(line, "arm status") == 0)
         {
             SEGGER_RTT_printf(0U, "yaw zero=%u active=%u actual=", arm_yaw_zero_valid, arm_yaw_angle_active);
             RTTPrintCentimeters(arm_yaw_angle_deg);
             SEGGER_RTT_WriteString(0U, " target=");
             RTTPrintCentimeters(arm_yaw_target_deg);
-            reply = " deg\r\n";
+            ArmStatus arm;
+            ArmGetStatus(&arm);
+            TestPrintf(" deg x=%ld x_ok=%u z=%ld z_ok=%u grip_cmd=%s jog=%c:%s\r\n",
+                       (long)arm.x, (unsigned)arm.x_valid, (long)arm.z, (unsigned)arm.z_valid,
+                       arm.grip_closed ? "close" : "open", arm.moving, arm.result);
+            return;
         }
+        else if (ChassisBusy()) reply = "ERR: chassis moving\r\n";
+        else if (strcmp(line, "arm grip open") == 0) reply = ArmGrip(false);
+        else if (strcmp(line, "arm grip close") == 0) reply = ArmGrip(true);
+        else if (strncmp(line, "arm x ", 6U) == 0 || strncmp(line, "arm z ", 6U) == 0)
+            reply = ParseArmJog(line);
         else if (strncmp(line, "arm yaw ", 8U) == 0)
         {
             const char *p = line + 8U;
@@ -982,7 +1022,7 @@ static void HandleRTTCommand(char *line)
     if ((line[0] == 'h' || line[0] == 'H') &&
         (line[1] == 'e' || line[1] == 'E'))
     {
-        SEGGER_RTT_WriteString(0U, "move <x_cm> <y_cm> | turn <deg> | wheels <turns> | speed <rpm> | stop | status | imu [on|off] | arm zero | arm yaw <deg> | arm status | arm stop\r\n");
+        SEGGER_RTT_WriteString(0U, "move <x_cm> <y_cm> | turn <deg> | wheels <turns> | speed <rpm> | stop | status | imu [on|off] | arm zero | arm yaw <deg> | arm status | arm stop | arm x <pulses> | arm z <pulses> | arm grip open|close\r\n");
         return;
     }
     if (line[0] == 'w' || line[0] == 'W')
@@ -1022,6 +1062,7 @@ static void HandleRTTCommand(char *line)
             PrintTestStatus();
             return;
         }
+        ArmStopAll();
         turn_active = false;
         handled_command_seq = chassis_test_command_seq;
         distance_speed_control_active = false;
@@ -1068,6 +1109,17 @@ static void HandleRTTCommand(char *line)
 
 static void AcceptTerminalCharacter(char character)
 {
+    static bool invalid;
+    if (invalid)
+    {
+        if (character == '\r' || character == '\n')
+        {
+            invalid = false;
+            rtt_line_length = 0;
+            TestWriteString("ERR: invalid input line\r\n");
+        }
+        return;
+    }
     if (character == '\r' || character == '\n')
     {
         if (rtt_line_length > 0U)
@@ -1082,6 +1134,7 @@ static void AcceptTerminalCharacter(char character)
     else if (character >= ' ' && character <= '~' &&
              rtt_line_length < TEST_RTT_LINE_SIZE - 1U)
         rtt_line[rtt_line_length++] = character;
+    else invalid = true;
 }
 
 static void ProcessTerminalInput(void)
