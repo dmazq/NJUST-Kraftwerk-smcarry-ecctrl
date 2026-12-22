@@ -119,9 +119,6 @@ targets:
             LIB_FLAGS: -lc -lm -lnosys -l:libarm_cortexM4lf_math.a
             output-format: elf
             remove-unused-input-sections: true
-        # Keep this empty so EIDE does not expand the linker script to an
-        # absolute path containing Chinese characters. LD_FLAGS above passes
-        # the script as a project-relative path instead.
         scatterFilePath: ""
         storageLayout:
           RAM: []

@@ -1,16 +1,12 @@
 #include "bsp_init.h"
+#include "main.h"
 #include "robot.h"
 #include "robot_def.h"
 
 #include "chassis.h"
-#include "gimbal.h"
-#include "shoot.h"
-#include "robot_cmd.h"
 #include "serial_cmd.h"
-#include "test/zdt_motor_test.h"
-#include "arm_control.h"
-
-#define ZDT_MOTOR_TEST_MODE 0
+#include "test/chassis_distance_test.h"
+#include "arm/arm_control.h"
 
 void RobotInit()
 {  
@@ -21,26 +17,18 @@ void RobotInit()
     
     BSPInit();
    
-#if ZDT_MOTOR_TEST_MODE
-    SerialCMDInit();
-    ZDTMotorTestInit();
-#else
     SerialCMDInit();
     ChassisInit();
+    ChassisDistanceTestInit();
     ArmControlInit();
-#endif
 
     __enable_irq();
 }
 
 void RobotTask()
 {
-#if ZDT_MOTOR_TEST_MODE
     SerialCMDTask();
-    ZDTMotorTestTask();
-#else
-    SerialCMDTask();
+    ChassisDistanceTestTask();
     ChassisTask();
     ArmControlTask();
-#endif
 }

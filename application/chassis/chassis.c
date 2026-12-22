@@ -10,14 +10,19 @@ enum
     WHEEL_RF,
     WHEEL_LB,
     WHEEL_RB,
-    WHEEL_COUNT,
+    WHEEL_COUNT = CHASSIS_WHEEL_COUNT,
 };
 
-#define CHASSIS_MOTOR_ACCELERATION 180U
+#define CHASSIS_MOTOR_ACCELERATION 245U
 #define CHASSIS_MAX_WHEEL_RPM 300.0f
 #define CHASSIS_POWER_ON_DELAY_MS 1000U
 #define CHASSIS_ENABLE_SETTLE_MS 100U
 #define CHASSIS_CMD_TIMEOUT_MS 100U
+#define CHASSIS_COMMAND_REFRESH_MS 100U
+#define CHASSIS_STOP_BURST_INTERVAL_MS 5U
+#define CHASSIS_STOP_BURST_COUNT 3U
+#define CHASSIS_FEEDBACK_INTERVAL_MS 20U
+#define CHASSIS_FEEDBACK_CONFIG_GAP_MS 5U
 
 // Adjust only these flags if a wheel rotates opposite to the expected direction.
 #define CHASSIS_LF_REVERSE false
@@ -30,6 +35,7 @@ typedef enum
     CHASSIS_WAIT_POWER_ON,
     CHASSIS_ENABLE_MOTORS,
     CHASSIS_WAIT_ENABLE,
+    CHASSIS_CONFIGURE_FEEDBACK,
     CHASSIS_RUNNING,
 } ChassisState_e;
 
@@ -40,8 +46,57 @@ static ChassisState_e chassis_state;
 static uint32_t state_time_ms;
 static uint32_t last_cmd_time_ms;
 static uint8_t enable_index;
+static uint8_t feedback_config_index;
+static uint32_t feedback_config_time_ms;
 static int16_t last_wheel_ref[WHEEL_COUNT];
-static bool stopped = true;
+static uint32_t last_wheel_command_ms[WHEEL_COUNT];
+static uint8_t stop_burst_remaining[WHEEL_COUNT];
+static bool position_move_active;
+static bool soft_brake_active;
+static uint8_t speed_command_acceleration;
+
+volatile int32_t chassis_wheel_position_units[CHASSIS_WHEEL_COUNT];
+volatile float chassis_wheel_angle_deg[CHASSIS_WHEEL_COUNT];
+volatile uint32_t chassis_wheel_feedback_count[CHASSIS_WHEEL_COUNT];
+volatile int16_t chassis_wheel_target_rpm[CHASSIS_WHEEL_COUNT];
+volatile float chassis_wheel_measured_rpm[CHASSIS_WHEEL_COUNT];
+
+static int32_t speed_debug_last_position[WHEEL_COUNT];
+static uint32_t speed_debug_last_count[WHEEL_COUNT];
+static uint32_t speed_debug_last_time_ms[WHEEL_COUNT];
+
+static void ChassisUpdateFeedbackDebug(uint32_t now)
+{
+    for (uint8_t i = 0U; i < WHEEL_COUNT; ++i)
+    {
+        if (wheel_motor[i] == NULL)
+            continue;
+
+        int32_t position = wheel_motor[i]->measure.position_pulses;
+        chassis_wheel_position_units[i] = position;
+        chassis_wheel_angle_deg[i] =
+            (float)position * 360.0f / (float)ZDT_EMM_POSITION_UNITS_PER_REV;
+        uint32_t count = wheel_motor[i]->measure.position_rx_count;
+        chassis_wheel_feedback_count[i] = count;
+
+        if (count != speed_debug_last_count[i])
+        {
+            uint32_t dt_ms = now - speed_debug_last_time_ms[i];
+            if (speed_debug_last_count[i] != 0U && dt_ms > 0U)
+            {
+                int32_t delta = (int32_t)((uint32_t)position -
+                                          (uint32_t)speed_debug_last_position[i]);
+                float rpm = (float)delta * 60000.0f /
+                            ((float)ZDT_EMM_POSITION_UNITS_PER_REV * (float)dt_ms);
+                chassis_wheel_measured_rpm[i] =
+                    wheel_motor[i]->reverse ? -rpm : rpm;
+            }
+            speed_debug_last_position[i] = position;
+            speed_debug_last_count[i] = count;
+            speed_debug_last_time_ms[i] = now;
+        }
+    }
+}
 
 static int16_t FloatToRpm(float value)
 {
@@ -77,43 +132,145 @@ static void ChassisInverseKinematics(const Chassis_Ctrl_Cmd_s *cmd,
         wheel_ref[i] = FloatToRpm(raw[i] * scale);
 }
 
-static void ChassisStopAll(void)
+static void ChassisApplyWheelRefs(const int16_t wheel_ref[WHEEL_COUNT], uint32_t now)
 {
-    if (stopped)
-        return;
-
-    bool all_sent = true;
-    for (uint8_t i = 0; i < WHEEL_COUNT; ++i)
+    bool sync_pending = false;
+    for (uint8_t i = 0U; i < WHEEL_COUNT; ++i)
     {
-        if (!ZDTMotorStop(wheel_motor[i], false))
-            all_sent = false;
+        chassis_wheel_target_rpm[i] = wheel_ref[i];
+        if (!soft_brake_active && wheel_ref[i] == 0 &&
+            last_wheel_ref[i] != 0 &&
+            stop_burst_remaining[i] == 0U)
+            stop_burst_remaining[i] = CHASSIS_STOP_BURST_COUNT;
+        else if (soft_brake_active || wheel_ref[i] != 0)
+            stop_burst_remaining[i] = 0U;
+
+        bool changed = wheel_ref[i] != last_wheel_ref[i];
+        bool refresh_due = now - last_wheel_command_ms[i] >= CHASSIS_COMMAND_REFRESH_MS;
+        bool stop_burst_due = wheel_ref[i] == 0 && stop_burst_remaining[i] > 0U &&
+                              now - last_wheel_command_ms[i] >=
+                                  CHASSIS_STOP_BURST_INTERVAL_MS;
+        if (!changed && !refresh_due && !stop_burst_due)
+            continue;
+
+        bool sent;
+        if (wheel_ref[i] == 0 && !soft_brake_active)
+            sent = ZDTMotorStop(wheel_motor[i], true);
         else
-            last_wheel_ref[i] = 0;
+            sent = ZDTMotorSetSpeed(wheel_motor[i], wheel_ref[i],
+                                    speed_command_acceleration, true);
+        if (sent)
+        {
+            sync_pending = true;
+            last_wheel_ref[i] = wheel_ref[i];
+            last_wheel_command_ms[i] = now;
+            if (wheel_ref[i] == 0 && stop_burst_remaining[i] > 0U)
+                --stop_burst_remaining[i];
+        }
     }
-    stopped = all_sent;
+
+    if (sync_pending)
+        (void)ZDTMotorSyncStart(wheel_motor[0]);
 }
 
-static void ChassisSendWheelRefs(const int16_t wheel_ref[WHEEL_COUNT])
+static void ChassisStopAll(uint32_t now)
 {
-    for (uint8_t i = 0; i < WHEEL_COUNT; ++i)
+    const int16_t stop_ref[WHEEL_COUNT] = {0};
+    ChassisApplyWheelRefs(stop_ref, now);
+}
+
+bool ChassisStartRelativeWheelMove(
+    const int32_t wheel_pulses[CHASSIS_WHEEL_COUNT],
+    uint16_t max_rpm, uint8_t acceleration)
+{
+    if (wheel_pulses == NULL || chassis_state != CHASSIS_RUNNING || max_rpm == 0U)
+        return false;
+
+    uint32_t max_pulses = 0U;
+    for (uint8_t i = 0U; i < WHEEL_COUNT; ++i)
     {
-        if (wheel_ref[i] != last_wheel_ref[i] &&
-            ZDTMotorSetRef(wheel_motor[i], wheel_ref[i]))
-            last_wheel_ref[i] = wheel_ref[i];
+        int64_t value = wheel_pulses[i];
+        uint32_t magnitude = value < 0 ? (uint32_t)-value : (uint32_t)value;
+        if (magnitude > max_pulses)
+            max_pulses = magnitude;
     }
-    stopped = false;
+    if (max_pulses == 0U)
+        return false;
+
+    position_move_active = false;
+    for (uint8_t i = 0U; i < WHEEL_COUNT; ++i)
+    {
+        int64_t value = wheel_pulses[i];
+        uint32_t magnitude = value < 0 ? (uint32_t)-value : (uint32_t)value;
+        uint32_t scaled_rpm = magnitude == 0U ? 1U :
+                              ((uint32_t)max_rpm * magnitude + max_pulses - 1U) /
+                                  max_pulses;
+        if (scaled_rpm == 0U)
+            scaled_rpm = 1U;
+        if (scaled_rpm > max_rpm)
+            scaled_rpm = max_rpm;
+
+        if (!ZDTMotorSetPosition(wheel_motor[i], wheel_pulses[i],
+                                 (uint16_t)scaled_rpm, acceleration,
+                                 false, true))
+        {
+            ChassisStopAll(HAL_GetTick());
+            return false;
+        }
+    }
+
+    if (!ZDTMotorSyncStart(wheel_motor[0]))
+    {
+        ChassisStopAll(HAL_GetTick());
+        return false;
+    }
+    position_move_active = true;
+    return true;
+}
+
+void ChassisSetSpeedAcceleration(uint8_t acceleration)
+{
+    speed_command_acceleration = acceleration == 0U ? 1U : acceleration;
+    for (uint8_t i = 0U; i < WHEEL_COUNT; ++i)
+        last_wheel_ref[i] = INT16_MIN;
+}
+
+void ChassisSetSoftBrakeActive(bool active)
+{
+    if (soft_brake_active == active)
+        return;
+
+    soft_brake_active = active;
+    for (uint8_t i = 0U; i < WHEEL_COUNT; ++i)
+    {
+        last_wheel_ref[i] = INT16_MIN;
+        stop_burst_remaining[i] = 0U;
+    }
+}
+
+void ChassisCancelPositionMove(void)
+{
+    position_move_active = false;
+    for (uint8_t i = 0U; i < WHEEL_COUNT; ++i)
+        last_wheel_ref[i] = INT16_MIN;
+    ChassisStopAll(HAL_GetTick());
+}
+
+bool ChassisPositionMoveIsActive(void)
+{
+    return position_move_active;
 }
 
 void ChassisInit(void)
 {
     const ZDTMotorInitConfig_s wheel_config[WHEEL_COUNT] = {
-        {.can_handle = &hcan1, .address = 1, .reverse = CHASSIS_LF_REVERSE,
+        {.can_handle = &hcan2, .address = 1, .reverse = CHASSIS_LF_REVERSE,
          .default_acceleration = CHASSIS_MOTOR_ACCELERATION, .tx_timeout_ms = 2},
-        {.can_handle = &hcan1, .address = 2, .reverse = CHASSIS_RF_REVERSE,
+        {.can_handle = &hcan2, .address = 2, .reverse = CHASSIS_RF_REVERSE,
          .default_acceleration = CHASSIS_MOTOR_ACCELERATION, .tx_timeout_ms = 2},
-        {.can_handle = &hcan1, .address = 3, .reverse = CHASSIS_LB_REVERSE,
+        {.can_handle = &hcan2, .address = 3, .reverse = CHASSIS_LB_REVERSE,
          .default_acceleration = CHASSIS_MOTOR_ACCELERATION, .tx_timeout_ms = 2},
-        {.can_handle = &hcan1, .address = 4, .reverse = CHASSIS_RB_REVERSE,
+        {.can_handle = &hcan2, .address = 4, .reverse = CHASSIS_RB_REVERSE,
          .default_acceleration = CHASSIS_MOTOR_ACCELERATION, .tx_timeout_ms = 2},
     };
 
@@ -121,14 +278,31 @@ void ChassisInit(void)
     {
         wheel_motor[i] = ZDTMotorInit(&wheel_config[i]);
         last_wheel_ref[i] = INT16_MIN;
+        last_wheel_command_ms[i] = 0U;
+        stop_burst_remaining[i] = 0U;
     }
 
     chassis_sub = SubRegister("chassis_cmd", sizeof(Chassis_Ctrl_Cmd_s));
     chassis_cmd.chassis_mode = CHASSIS_STOP;
     enable_index = 0U;
-    stopped = true;
+    feedback_config_index = 0U;
     state_time_ms = HAL_GetTick();
     last_cmd_time_ms = state_time_ms;
+    feedback_config_time_ms = state_time_ms;
+    position_move_active = false;
+    soft_brake_active = false;
+    speed_command_acceleration = CHASSIS_MOTOR_ACCELERATION;
+    for (uint8_t i = 0U; i < WHEEL_COUNT; ++i)
+    {
+        chassis_wheel_position_units[i] = 0;
+        chassis_wheel_angle_deg[i] = 0.0f;
+        chassis_wheel_feedback_count[i] = 0U;
+        chassis_wheel_target_rpm[i] = 0;
+        chassis_wheel_measured_rpm[i] = 0.0f;
+        speed_debug_last_position[i] = 0;
+        speed_debug_last_count[i] = 0U;
+        speed_debug_last_time_ms[i] = state_time_ms;
+    }
     chassis_state = CHASSIS_WAIT_POWER_ON;
 }
 
@@ -137,6 +311,7 @@ void ChassisTask(void)
     uint32_t now = HAL_GetTick();
     if (SubGetMessage(chassis_sub, &chassis_cmd))
         last_cmd_time_ms = now;
+    ChassisUpdateFeedbackDebug(now);
 
     switch (chassis_state)
     {
@@ -161,25 +336,38 @@ void ChassisTask(void)
     case CHASSIS_WAIT_ENABLE:
         if (now - state_time_ms >= CHASSIS_ENABLE_SETTLE_MS)
         {
-            for (uint8_t i = 0; i < WHEEL_COUNT; ++i)
-                last_wheel_ref[i] = 0;
-            stopped = false;
-            ChassisStopAll();
-            chassis_state = CHASSIS_RUNNING;
+            ChassisStopAll(now);
+            feedback_config_index = 0U;
+            feedback_config_time_ms = now;
+            chassis_state = CHASSIS_CONFIGURE_FEEDBACK;
+        }
+        break;
+
+    case CHASSIS_CONFIGURE_FEEDBACK:
+        if (now - feedback_config_time_ms >= CHASSIS_FEEDBACK_CONFIG_GAP_MS &&
+            ZDTMotorStartTimedReport(wheel_motor[feedback_config_index],
+                                     ZDT_REPORT_REALTIME_POSITION,
+                                     CHASSIS_FEEDBACK_INTERVAL_MS))
+        {
+            feedback_config_time_ms = now;
+            if (++feedback_config_index >= WHEEL_COUNT)
+                chassis_state = CHASSIS_RUNNING;
         }
         break;
 
     case CHASSIS_RUNNING:
+        if (position_move_active)
+            break;
         if (chassis_cmd.chassis_mode == CHASSIS_STOP ||
             now - last_cmd_time_ms > CHASSIS_CMD_TIMEOUT_MS)
         {
-            ChassisStopAll();
+            ChassisStopAll(now);
         }
         else
         {
             int16_t wheel_ref[WHEEL_COUNT];
             ChassisInverseKinematics(&chassis_cmd, wheel_ref);
-            ChassisSendWheelRefs(wheel_ref);
+            ChassisApplyWheelRefs(wheel_ref, now);
         }
         break;
     }

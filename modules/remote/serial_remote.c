@@ -7,20 +7,23 @@
 #define SERIAL_REMOTE_SOURCE 0xA0U
 #define SERIAL_REMOTE_TYPE_DISCONNECTED 0x00U
 #define SERIAL_REMOTE_TYPE_STANDARD 0x01U
+#define SERIAL_REMOTE_STATUS_CONNECTED 0x55U
+#define SERIAL_REMOTE_STATUS_DISCONNECTED 0xFFU
 #define SERIAL_REMOTE_TIMEOUT_MS 200U
 #define SERIAL_REMOTE_RECOVERY_INTERVAL_MS 500U
 #define SERIAL_REMOTE_RX_BUFFER_SIZE 64U
 
 static USARTInstance *remote_uart;
 static SerialRemoteData_s remote_data;
-static uint8_t rx_frame[SERIAL_REMOTE_FRAME_SIZE];
+static uint8_t rx_frame[SERIAL_REMOTE_MAX_FRAME_SIZE];
 static uint8_t rx_index;
+static uint8_t rx_frame_size;
 static uint32_t last_recovery_ms;
 
-static uint8_t SerialRemoteChecksum(const uint8_t *frame)
+static uint8_t SerialRemoteChecksum(const uint8_t *frame, uint8_t frame_size)
 {
     uint8_t checksum = 0;
-    for (uint8_t i = 0; i < SERIAL_REMOTE_FRAME_SIZE - 1U; ++i)
+    for (uint8_t i = 0; i < frame_size - 1U; ++i)
         checksum = (uint8_t)(checksum + frame[i]);
     return checksum;
 }
@@ -38,21 +41,33 @@ static void SerialRemoteClearControls(void)
     remote_data.left_trigger = 0;
 }
 
-static void SerialRemoteParseFrame(const uint8_t *frame)
+static void SerialRemoteParseFrame(const uint8_t *frame, uint8_t frame_size)
 {
     if (frame[3] != SERIAL_REMOTE_SOURCE ||
-        frame[SERIAL_REMOTE_FRAME_SIZE - 1U] != SerialRemoteChecksum(frame))
+        frame[frame_size - 1U] != SerialRemoteChecksum(frame, frame_size))
     {
         ++remote_data.invalid_frame_count;
         return;
     }
 
-    if (frame[4] == SERIAL_REMOTE_TYPE_DISCONNECTED)
+    if (frame_size == SERIAL_REMOTE_STATUS_FRAME_SIZE &&
+        frame[4] == SERIAL_REMOTE_TYPE_DISCONNECTED)
     {
-        SerialRemoteClearControls();
-        remote_data.connected = false;
+        if (frame[5] == SERIAL_REMOTE_STATUS_CONNECTED)
+            remote_data.connected = true;
+        else if (frame[5] == SERIAL_REMOTE_STATUS_DISCONNECTED)
+        {
+            SerialRemoteClearControls();
+            remote_data.connected = false;
+        }
+        else
+        {
+            ++remote_data.invalid_frame_count;
+            return;
+        }
     }
-    else if (frame[4] == SERIAL_REMOTE_TYPE_STANDARD)
+    else if (frame_size == SERIAL_REMOTE_STANDARD_FRAME_SIZE &&
+             frame[4] == SERIAL_REMOTE_TYPE_STANDARD)
     {
         remote_data.left_x = (int8_t)frame[5];
         remote_data.left_y = (int8_t)frame[6];
@@ -91,15 +106,22 @@ static void SerialRemoteAcceptByte(uint8_t byte)
     }
 
     rx_frame[rx_index++] = byte;
-    if (rx_index == 3U && rx_frame[2] != SERIAL_REMOTE_FRAME_SIZE)
+    if (rx_index == 3U)
     {
-        ++remote_data.invalid_frame_count;
-        rx_index = 0U;
+        rx_frame_size = rx_frame[2];
+        if (rx_frame_size != SERIAL_REMOTE_STATUS_FRAME_SIZE &&
+            rx_frame_size != SERIAL_REMOTE_STANDARD_FRAME_SIZE)
+        {
+            ++remote_data.invalid_frame_count;
+            rx_index = 0U;
+            rx_frame_size = 0U;
+        }
     }
-    else if (rx_index == SERIAL_REMOTE_FRAME_SIZE)
+    else if (rx_frame_size != 0U && rx_index == rx_frame_size)
     {
-        SerialRemoteParseFrame(rx_frame);
+        SerialRemoteParseFrame(rx_frame, rx_frame_size);
         rx_index = 0U;
+        rx_frame_size = 0U;
     }
 }
 
@@ -119,6 +141,7 @@ const SerialRemoteData_s *SerialRemoteInit(UART_HandleTypeDef *uart_handle)
 
     memset(&remote_data, 0, sizeof(remote_data));
     rx_index = 0U;
+    rx_frame_size = 0U;
     last_recovery_ms = HAL_GetTick();
     remote_uart = USARTRegister(&config);
     return &remote_data;
@@ -134,6 +157,7 @@ bool SerialRemoteIsOnline(void)
         now - last_recovery_ms >= SERIAL_REMOTE_RECOVERY_INTERVAL_MS)
     {
         rx_index = 0U;
+        rx_frame_size = 0U;
         USARTRestartReceive(remote_uart);
         last_recovery_ms = now;
         ++remote_data.recovery_count;

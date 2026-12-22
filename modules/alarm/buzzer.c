@@ -1,98 +1,155 @@
-#include "bsp_pwm.h"
 #include "buzzer.h"
-#include "bsp_dwt.h"
-#include "string.h"
 #include <stdlib.h>
-static PWMInstance *buzzer;
-static uint8_t idx;
-static BuzzzerInstance *buzzer_list[BUZZER_DEVICE_CNT] = {0};
 
-/**
- * @brief 蜂鸣器初始化
- * 
- */
-void buzzer_init()
+#define BUZZER_DUTY_PERCENT 12.0f
+#define BUZZER_NOTE_ON_PERCENT 90U
+
+static PWMInstance *buzzer_pwm;
+static BuzzzerInstance *alarm_list[BUZZER_DEVICE_CNT];
+
+static const BuzzerNote_s *melody;
+static size_t melody_count;
+static size_t melody_index;
+static uint32_t note_start_ms;
+static bool melody_repeat;
+static bool melody_playing;
+static bool note_sounding;
+
+static void BuzzerSilence(void)
 {
-    PWM_Init_Config_s buzzer_config = {
+    if (buzzer_pwm != NULL)
+        PWMSetDutyRatio(buzzer_pwm, 0.0f);
+    note_sounding = false;
+}
+
+static void BuzzerSetFrequency(uint16_t frequency_hz, float duty_percent)
+{
+    if (buzzer_pwm == NULL || frequency_hz == 0U)
+    {
+        BuzzerSilence();
+        return;
+    }
+
+    PWMSetPeriod(buzzer_pwm, 1000.0f / (float)frequency_hz);
+    PWMSetDutyRatio(buzzer_pwm, duty_percent);
+    note_sounding = true;
+}
+
+void buzzer_init(void)
+{
+    if (buzzer_pwm != NULL)
+        return;
+
+    PWM_Init_Config_s config = {
         .htim = &htim12,
-        .channel= TIM_CHANNEL_1,
-        .dutyratio = 0,
-        .period = 1,
+        .channel = TIM_CHANNEL_1,
+        .dutyratio = 0.0f,
+        .period = 1.0f,
     };
-    buzzer = PWMRegister(&buzzer_config);
+    buzzer_pwm = PWMRegister(&config);
+    BuzzerSilence();
 }
 
-BuzzzerInstance *BuzzerRegister(Buzzer_config_s *config)
+BuzzzerInstance *BuzzerRegister(const Buzzer_config_s *config)
 {
-    if (config->alarm_level > BUZZER_DEVICE_CNT) // 超过最大实例数,考虑增加或查看是否有内存泄漏
-        while (1)
-            ;
-    BuzzzerInstance *buzzer_temp = (BuzzzerInstance *)malloc(sizeof(BuzzzerInstance));
-    memset(buzzer_temp, 0, sizeof(BuzzzerInstance));
+    if (config == NULL || config->alarm_level >= BUZZER_DEVICE_CNT)
+        return NULL;
 
-    buzzer_temp->alarm_level = config->alarm_level;
-    buzzer_temp->loudness = config->loudness;
-    buzzer_temp->octave = config->octave;
-    buzzer_temp->alarm_state = ALARM_OFF;
+    BuzzzerInstance *instance = malloc(sizeof(*instance));
+    if (instance == NULL)
+        return NULL;
 
-    buzzer_list[config->alarm_level] = buzzer_temp;
-    return buzzer_temp;
-
+    instance->alarm_level = config->alarm_level;
+    instance->frequency_hz = config->frequency_hz;
+    instance->loudness = config->loudness;
+    instance->alarm_state = ALARM_OFF;
+    alarm_list[config->alarm_level] = instance;
+    return instance;
 }
 
-void AlarmSetStatus(BuzzzerInstance *buzzer, AlarmState_e state)
+void AlarmSetStatus(BuzzzerInstance *instance, AlarmState_e state)
 {
-    buzzer->alarm_state = state;
+    if (instance != NULL)
+        instance->alarm_state = state;
 }
 
-void BuzzerTask()
+bool BuzzerPlay(const BuzzerNote_s *notes, size_t note_count, bool repeat)
 {
-    BuzzzerInstance *buzz;
+    if (buzzer_pwm == NULL || notes == NULL || note_count == 0U)
+        return false;
+
+    melody = notes;
+    melody_count = note_count;
+    melody_index = 0U;
+    melody_repeat = repeat;
+    melody_playing = true;
+    note_start_ms = HAL_GetTick();
+    BuzzerSetFrequency(melody[0].frequency_hz, BUZZER_DUTY_PERCENT);
+    return true;
+}
+
+void BuzzerStop(void)
+{
+    melody_playing = false;
+    melody = NULL;
+    melody_count = 0U;
+    melody_index = 0U;
+    BuzzerSilence();
+}
+
+bool BuzzerIsPlaying(void)
+{
+    return melody_playing;
+}
+
+static void BuzzerMelodyTask(uint32_t now)
+{
+    const BuzzerNote_s *note = &melody[melody_index];
+    uint32_t elapsed = now - note_start_ms;
+    uint32_t sound_time = (uint32_t)note->duration_ms * BUZZER_NOTE_ON_PERCENT / 100U;
+
+    if (note_sounding && elapsed >= sound_time)
+        BuzzerSilence();
+
+    if (elapsed < note->duration_ms)
+        return;
+
+    ++melody_index;
+    if (melody_index >= melody_count)
+    {
+        if (!melody_repeat)
+        {
+            BuzzerStop();
+            return;
+        }
+        melody_index = 0U;
+    }
+
+    note_start_ms = now;
+    BuzzerSetFrequency(melody[melody_index].frequency_hz, BUZZER_DUTY_PERCENT);
+}
+
+static void BuzzerAlarmTask(void)
+{
     for (size_t i = 0; i < BUZZER_DEVICE_CNT; ++i)
     {
-        buzz = buzzer_list[i];
-        if(buzz->alarm_level > ALARM_LEVEL_LOW)
+        BuzzzerInstance *alarm = alarm_list[i];
+        if (alarm != NULL && alarm->alarm_state == ALARM_ON)
         {
-            continue;
+            BuzzerSetFrequency(alarm->frequency_hz, alarm->loudness);
+            return;
         }
-        if(buzz->alarm_state == ALARM_OFF)
-        {
-            PWMSetDutyRatio(buzzer, 0);
-        }
-        else
-        {
-            PWMSetDutyRatio(buzzer, buzz->loudness);
-            switch (buzz->octave)
-            {
-            case OCTAVE_1:
-                PWMSetPeriod(buzzer, (float)1000/DoFreq);
-                break;
-            case OCTAVE_2:
-                PWMSetPeriod(buzzer, (float)1000/ReFreq);
-                break;
-            case OCTAVE_3:
-                PWMSetPeriod(buzzer, (float)1000/MiFreq);
-                break;
-            case OCTAVE_4:
-                PWMSetPeriod(buzzer, (float)1000/FaFreq);
-                break;
-            case OCTAVE_5:
-                PWMSetPeriod(buzzer, (float)1000/SoFreq);
-                break;
-            case OCTAVE_6:
-                PWMSetPeriod(buzzer, (float)1000/LaFreq);
-                break;
-            case OCTAVE_7:
-                PWMSetPeriod(buzzer, (float)1000/SiFreq);
-                break;
-            }
-            break;
-        }
-        
     }
-    
+    BuzzerSilence();
 }
 
+void BuzzerTask(void)
+{
+    if (buzzer_pwm == NULL)
+        return;
 
-
-
+    if (melody_playing)
+        BuzzerMelodyTask(HAL_GetTick());
+    else
+        BuzzerAlarmTask();
+}

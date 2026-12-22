@@ -47,6 +47,7 @@ static void ZDTMotorDecode(CANInstance *can)
                                      ((uint32_t)can->rx_buff[4] << 8U) |
                                      can->rx_buff[5]);
         motor->measure.position_pulses = can->rx_buff[1] ? -position : position;
+        ++motor->measure.position_rx_count;
     }
 }
 
@@ -150,6 +151,20 @@ bool ZDTMotorRequestPosition(ZDTMotorInstance *motor)
     if (motor == NULL)
         return false;
     const uint8_t command[] = {0x36U, ZDT_COMMAND_END};
+    return ZDTMotorSend(motor, command, sizeof(command));
+}
+
+bool ZDTMotorStartTimedReport(ZDTMotorInstance *motor, uint8_t information_code,
+                              uint16_t interval_ms)
+{
+    if (motor == NULL || interval_ms == 0U)
+        return false;
+
+    const uint8_t command[] = {
+        0x11U, 0x18U, information_code,
+        (uint8_t)(interval_ms >> 8U), (uint8_t)interval_ms,
+        ZDT_COMMAND_END,
+    };
     return ZDTMotorSend(motor, command, sizeof(command));
 }
 
