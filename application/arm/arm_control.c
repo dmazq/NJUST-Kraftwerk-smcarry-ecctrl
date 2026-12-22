@@ -66,7 +66,7 @@ static uint8_t last_gripper_closed;
 #define ARM_YAW_TEST_LIMIT_DEG 30.0f
 #define ARM_YAW_POSITION_KP 4.8f
 #define ARM_YAW_POSITION_MAX_RAD_S 0.60f
-#define ARM_YAW_DEADBAND_DEG 0.5f
+#define ARM_YAW_DEADBAND_DEG 0.12f
 // Limited MIT position correction, including while holding (2 deg * 6 Nm/rad ~ 0.21 Nm).
 #define ARM_YAW_HOLD_KP 6.0f
 #define ARM_YAW_CORRECTION_LIMIT_DEG 2.0f
@@ -77,6 +77,11 @@ static bool yaw_settling;
 static const float yaw_zero_rad = -2.4416f; // DM output position (rad) at mechanical zero
 static uint32_t yaw_move_started_ms;
 static bool yaw_reached;
+static bool jog_reference_valid, relative_yaw;
+static float jog_reference_deg;
+#define ARM_YAW_JOG_MAX_DEG 3.0f
+#define ARM_YAW_TRAVEL_DEG 180.0f
+#define ARM_YAW_JOG_RATE 0.14f
 static bool yaw_wait_stick_neutral;
 volatile float arm_yaw_angle_deg, arm_yaw_target_deg;
 volatile unsigned arm_yaw_zero_valid, arm_yaw_angle_active;
@@ -118,7 +123,7 @@ static bool Fresh(const ArmAxis *a, uint32_t now)
 
 bool ArmJogBusy(void)
 {
-    return moving != NULL;
+    return moving != NULL || (arm_yaw_angle_active && !yaw_reached);
 }
 
 static void StopJog(const char *reason)
@@ -176,7 +181,7 @@ static void PollAxes(uint32_t now)
         StopJog("travel_fault");
         return;
     }
-    if (error < -40 || error > 40)
+    if (error < -75 || error > 75)
         settling = false;
     else if (!settling)
     {
@@ -238,6 +243,7 @@ const char *ArmGrip(bool closed)
 void ArmGetStatus(ArmStatus *s)
 {
     uint32_t now = HAL_GetTick();
+    s->yaw_reached = arm_yaw_angle_active && yaw_reached;
     s->x = axes[0].position;
     s->z = axes[1].position;
     s->x_valid = Fresh(&axes[0], now);
@@ -263,19 +269,42 @@ const char *ArmYawTarget(float degrees)
     if (!(degrees >= -ARM_YAW_TEST_LIMIT_DEG && degrees <= ARM_YAW_TEST_LIMIT_DEG))
         return "ERR: yaw range -30..30 deg\r\n";
     if (!YawReady() || !arm_yaw_zero_valid) return "ERR: yaw feedback not ready\r\n";
-    if (moving || arm_yaw_angle_deg < -ARM_YAW_TEST_LIMIT_DEG - 2.0f ||
+    if (ArmJogBusy() || arm_yaw_angle_deg < -ARM_YAW_TEST_LIMIT_DEG - 2.0f ||
         arm_yaw_angle_deg > ARM_YAW_TEST_LIMIT_DEG + 2.0f)
         return "ERR: busy or outside yaw commissioning range\r\n";
     if (arm_cmd.yaw_velocity != 0.0f) return "ERR: center yaw stick first\r\n";
     float target = yaw_zero_rad + degrees / ARM_YAW_DEG_PER_RAD;
     if (target >= ARM_YAW_P_MAX || target <= -ARM_YAW_P_MAX)
         return "ERR: target outside encoder range\r\n";
+    relative_yaw = false;
     arm_yaw_target_deg = degrees;
     arm_yaw_angle_active = 1U;
     yaw_move_started_ms = HAL_GetTick();
     yaw_settling = false;
     yaw_reached = false;
     return "arm yaw accepted\r\n";
+}
+
+// Relative jog is independent of the stored absolute reference. It never wraps.
+const char *ArmYawJog(float delta)
+{
+    if (!ManualReady() || !jog_reference_valid || !arm_yaw_zero_valid)
+        return "ERR: arm busy or yaw feedback stale\r\n";
+    if (!(delta >= -ARM_YAW_JOG_MAX_DEG && delta <= ARM_YAW_JOG_MAX_DEG) || delta == 0.0f)
+        return "ERR: dyaw nonzero +/-3 deg\r\n";
+    float target = arm_yaw_angle_deg + delta;
+    float offset = target - jog_reference_deg;
+    float rad = yaw_zero_rad + target / ARM_YAW_DEG_PER_RAD;
+    if (offset < -ARM_YAW_TRAVEL_DEG || offset > ARM_YAW_TRAVEL_DEG ||
+        rad <= -ARM_YAW_P_MAX || rad >= ARM_YAW_P_MAX)
+        return "ERR: yaw travel limit\r\n";
+    relative_yaw = true;
+    arm_yaw_target_deg = target;
+    arm_yaw_angle_active = 1U;
+    yaw_move_started_ms = HAL_GetTick();
+    yaw_settling = false;
+    yaw_reached = false;
+    return "arm dyaw accepted\r\n";
 }
 
 static float LimitYawVelocity(float velocity)
@@ -429,13 +458,21 @@ void ArmControlTask(void)
             arm_yaw_zero_valid = 0U; // drive may have reset; never resume an old target
         }
         if (arm_yaw_zero_valid)
+        {
             arm_yaw_angle_deg = (yaw_motor->measure.position - yaw_zero_rad) * ARM_YAW_DEG_PER_RAD;
+            if (!jog_reference_valid)
+            {
+                jog_reference_deg = arm_yaw_angle_deg;
+                jog_reference_valid = true;
+            }
+        }
         if (arm_yaw_angle_active)
         {
             float error = arm_yaw_target_deg - arm_yaw_angle_deg;
             yaw_velocity = error * (ARM_YAW_POSITION_KP / ARM_YAW_DEG_PER_RAD);
-            if (yaw_velocity > ARM_YAW_POSITION_MAX_RAD_S) yaw_velocity = ARM_YAW_POSITION_MAX_RAD_S;
-            if (yaw_velocity < -ARM_YAW_POSITION_MAX_RAD_S) yaw_velocity = -ARM_YAW_POSITION_MAX_RAD_S;
+            float limit = relative_yaw ? ARM_YAW_JOG_RATE : ARM_YAW_POSITION_MAX_RAD_S;
+            if (yaw_velocity > limit) yaw_velocity = limit;
+            if (yaw_velocity < -limit) yaw_velocity = -limit;
             bool near = error >= -ARM_YAW_DEADBAND_DEG && error <= ARM_YAW_DEADBAND_DEG;
             if (near) yaw_velocity = 0.0f; // position correction remains active
             if (near && yaw_motor->measure.velocity >= -ARM_YAW_SETTLE_SPEED_RAD_S &&
@@ -451,9 +488,12 @@ void ArmControlTask(void)
                 yaw_reached = false;
                 yaw_settling = false;
             }
-            if (arm_yaw_angle_deg < -ARM_YAW_TEST_LIMIT_DEG - 2.0f ||
-                arm_yaw_angle_deg > ARM_YAW_TEST_LIMIT_DEG + 2.0f ||
-                (!yaw_reached && now - yaw_move_started_ms > 10000U) ||
+            float offset = arm_yaw_angle_deg - jog_reference_deg;
+            if ((!relative_yaw && (arm_yaw_angle_deg < -ARM_YAW_TEST_LIMIT_DEG - 2.0f ||
+                                   arm_yaw_angle_deg > ARM_YAW_TEST_LIMIT_DEG + 2.0f)) ||
+                (relative_yaw && (offset < -ARM_YAW_TRAVEL_DEG || offset > ARM_YAW_TRAVEL_DEG ||
+                                  error < -4.0f || error > 4.0f)) ||
+                (!yaw_reached && now - yaw_move_started_ms > (relative_yaw ? 2500U : 10000U)) ||
                 (command_valid && arm_cmd.yaw_velocity != 0.0f))
                 ArmYawStop();
         }

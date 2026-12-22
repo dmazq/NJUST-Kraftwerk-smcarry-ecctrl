@@ -978,8 +978,8 @@ static void HandleRTTCommand(char *line)
             RTTPrintCentimeters(arm_yaw_target_deg);
             ArmStatus arm;
             ArmGetStatus(&arm);
-            TestPrintf(" deg x=%ld x_ok=%u z=%ld z_ok=%u grip_cmd=%s jog=%c:%s\r\n",
-                       (long)arm.x, (unsigned)arm.x_valid, (long)arm.z, (unsigned)arm.z_valid,
+            TestPrintf(" deg settled=%u x=%ld x_ok=%u z=%ld z_ok=%u grip_cmd=%s jog=%c:%s\r\n",
+                       (unsigned)arm.yaw_reached, (long)arm.x, (unsigned)arm.x_valid, (long)arm.z, (unsigned)arm.z_valid,
                        arm.grip_closed ? "close" : "open", arm.moving, arm.result);
             return;
         }
@@ -988,13 +988,14 @@ static void HandleRTTCommand(char *line)
         else if (strcmp(line, "arm grip close") == 0) reply = ArmGrip(true);
         else if (strncmp(line, "arm x ", 6U) == 0 || strncmp(line, "arm z ", 6U) == 0)
             reply = ParseArmJog(line);
-        else if (strncmp(line, "arm yaw ", 8U) == 0)
+        else if (strncmp(line, "arm yaw ", 8U) == 0 || strncmp(line, "arm dyaw ", 9U) == 0)
         {
-            const char *p = line + 8U;
+            bool relative = line[4] == 'd';
+            const char *p = line + (relative ? 9U : 8U);
             while (*p == ' ') ++p;
             float degrees;
             if ((*p == '+' || *p == '-' || *p == '.' || (*p >= '0' && *p <= '9')) &&
-                ParseNextNumber(&p, &degrees) && *p == '\0') reply = ArmYawTarget(degrees);
+                ParseNextNumber(&p, &degrees) && *p == '\0') reply = relative ? ArmYawJog(degrees) : ArmYawTarget(degrees);
         }
         SEGGER_RTT_WriteString(0U, reply);
         return;
@@ -1022,7 +1023,7 @@ static void HandleRTTCommand(char *line)
     if ((line[0] == 'h' || line[0] == 'H') &&
         (line[1] == 'e' || line[1] == 'E'))
     {
-        SEGGER_RTT_WriteString(0U, "move <x_cm> <y_cm> | turn <deg> | wheels <turns> | speed <rpm> | stop | status | imu [on|off] | arm zero | arm yaw <deg> | arm status | arm stop | arm x <pulses> | arm z <pulses> | arm grip open|close\r\n");
+        SEGGER_RTT_WriteString(0U, "move <x_cm> <y_cm> | turn <deg> | wheels <turns> | speed <rpm> | stop | status | imu [on|off] | arm zero | arm yaw <deg> | arm dyaw <deg> | arm status | arm stop | arm x <pulses> | arm z <pulses> | arm grip open|close\r\n");
         return;
     }
     if (line[0] == 'w' || line[0] == 'W')

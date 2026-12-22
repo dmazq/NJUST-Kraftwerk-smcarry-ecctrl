@@ -21,7 +21,14 @@ typedef struct {
 static struct { bool remote_online; float yaw_velocity; } arm_cmd;
 static int last_gripper_closed, gripper_servo, stops, commands, angle;
 static bool ready = true, yaw_reached, tx_ok = true;
-static uint32_t now;
+static uint32_t now, yaw_move_started_ms;
+static bool relative_yaw, jog_reference_valid, yaw_settling;
+static const float yaw_zero_rad=-2.4416f;
+static float jog_reference_deg;
+#define ARM_YAW_DEG_PER_RAD 57.2957795f
+#define ARM_YAW_JOG_MAX_DEG 3.0f
+#define ARM_YAW_TRAVEL_DEG 180.0f
+#define ARM_YAW_P_MAX 12.5f
 static bool YawReady(void){ return ready; }
 static uint32_t HAL_GetTick(void){ return now; }
 static void ZDTMotorRequestPosition(ZDTMotorInstance *m){ assert(m); }
@@ -37,6 +44,7 @@ volatile float arm_yaw_angle_deg,arm_yaw_target_deg;
 #define ARM_GRIPPER_CLOSED_ANGLE_DEG 80
 '''
 code += arm[arm.index('// UART commands'):arm.index('void ArmYawStop(void)')]
+code += arm[arm.index('const char *ArmYawJog'):arm.index('static float LimitYawVelocity')]
 code += term[term.index('static const char *ParseArmJog'):term.index('static void HandleRTTCommand')]
 code += r'''
 static void feedback(int x,int z,uint32_t time){
@@ -72,6 +80,13 @@ int main(void){
     assert(moving && stop_pending);tx_ok=true;PollAxes(now);assert(!moving);
     ArmJog('z',20);feedback(1024,1000,1801);assert(!moving);
     ArmJog('z',10);ArmStopAll();assert(!moving);
+    ERROR(ArmYawJog(1));
+    arm_yaw_zero_valid=1; jog_reference_valid=true; jog_reference_deg=arm_yaw_angle_deg=176.6f;
+    ERROR(ArmYawJog(0));ERROR(ArmYawJog(3.01f));ERROR(ArmYawJog(-4));
+    ArmYawJog(-1);assert(ArmJogBusy() && arm_yaw_target_deg==175.6f);
+    ERROR(ArmYawJog(-1)); ArmStopAll();
+    arm_yaw_angle_deg=356.5f;ERROR(ArmYawJog(1));
+    arm_yaw_angle_deg=-3.3f;ERROR(ArmYawJog(-1));
     ready=false;ERROR(ArmGrip(true));ERROR(ArmJog('x',10));
     puts("arm jog simulated tests passed");
 }
