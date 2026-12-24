@@ -1,0 +1,7 @@
+connect
+halt
+loadbin build/basic_framework_ATYPE.bin, 0x08000000
+verifybin build/basic_framework_ATYPE.bin, 0x08000000
+r
+g
+exit

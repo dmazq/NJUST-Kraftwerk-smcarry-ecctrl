@@ -86,42 +86,20 @@ modules/algorithm/MahonyAHRS.c \
 modules/algorithm/crc8.c \
 modules/algorithm/crc16.c \
 modules/algorithm/user_lib.c \
-modules/master_machine/master_process.c \
-modules/master_machine/seasky_protocol.c \
-modules/master_machine/openmv.c \
-modules/motor/DJImotor/dji_motor.c \
-modules/motor/HTmotor/HT04.c \
-modules/motor/LKmotor/LK9025.c \
 modules/motor/step_motor/step_motor.c \
-modules/motor/servo_motor/servo_motor.c \
-modules/motor/motor_task.c \
-modules/motor/PWMmotor/pwm_motor.c \
 modules/oled/oled.c \
-modules/remote/remote_control.c \
-modules/can_comm/can_comm.c \
-modules/message_center/message_center.c \
 modules/daemon/daemon.c \
-modules/vofa/vofa.c \
 modules/mpu6500/mpu6500.c \
 modules/mpu6500/imu_temperature.c \
-modules/alarm/buzzer.c \
-modules/bluetooth/HC05.c \
-modules/graysensor/graysensor.c \
 modules/mpu6500/mpu6500driver.c \
-modules/TFminiPlus/tfminiplus.c \
-modules/power/power.c \
 modules/key/key.c \
-application/gimbal/gimbal.c \
-application/test/chassis_distance_test.c \
+application/chassis/motion.c \
 application/arm/arm_control.c \
 application/cmd/serial_cmd.c \
-application/music/one_last_kiss.c \
 modules/display/tjc_screen.c \
 modules/motor/dm_motor.c \
 modules/motor/servo_motor/pwm_servo.c \
-modules/remote/serial_remote.c \
 application/chassis/chassis.c \
-application/cmd/robot_cmd.c \
 application/robot.c \
 Core/Src/main.c \
 Core/Src/gpio.c \
@@ -215,12 +193,9 @@ C_INCLUDES =  \
 -IMiddlewares/Third_Party/SEGGER/RTT \
 -IMiddlewares/Third_Party/SEGGER/Config \
 -Iapplication/chassis \
--Iapplication/gimbal \
 -Iapplication/cmd \
--Iapplication/arm \
--Iapplication/music \
 -Imodules/display \
--Iapplication/test \
+-Iapplication/arm \
 -Iapplication \
 -Ibsp/dwt \
 -Ibsp/can \
@@ -242,7 +217,6 @@ C_INCLUDES =  \
 -Imodules/motor \
 -Imodules/oled \
 -Imodules/mpu6500 \
--Imodules/remote \
 -Imodules/can_comm \
 -Imodules/message_center \
 -Imodules/daemon \
@@ -315,7 +289,11 @@ $(BUILD_DIR)/%.bin: $(BUILD_DIR)/%.elf | $(BUILD_DIR)
 	$(BIN) $< $@	
 	
 $(BUILD_DIR):
-	@mkdir $@		
+ifeq ($(OS),Windows_NT)
+	@if not exist "$@" mkdir "$@"
+else
+	@mkdir -p "$@"
+endif
 
 #######################################
 # clean up

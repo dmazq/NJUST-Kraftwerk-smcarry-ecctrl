@@ -12,6 +12,9 @@ typedef struct
     const char *result;
 } ArmStatus;
 
+void ArmWatch(void);
+const char *ArmRun(char axis, int pulses);
+const char *ArmRotate(float delta);
 bool ArmJogBusy(void);
 const char *ArmJog(char axis, int pulses);
 const char *ArmGrip(bool closed);

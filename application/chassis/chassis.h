@@ -18,6 +18,9 @@ extern volatile float chassis_wheel_measured_rpm[CHASSIS_WHEEL_COUNT];
  * 
  */
 void ChassisInit(void);
+void ChassisSetVelocity(float x, float y, float yaw);
+bool ChassisFault(void);
+void ChassisDiagnostics(void);
 
 /**
  * @brief 底盘应用任务,放入实时系统以一定频率运行

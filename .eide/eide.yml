@@ -43,10 +43,8 @@ targets:
         - Middlewares/Third_Party/SEGGER/Config
         - application
         - application/chassis
-        - application/shoot
-        - application/gimbal
         - application/cmd
-        - application/test
+        - application/arm
         - bsp
         - bsp/dwt
         - bsp/can
@@ -68,7 +66,6 @@ targets:
         - modules/motor/PWMmotor
         - modules/oled
         - modules/mpu6500
-        - modules/remote
         - modules/can_comm
         - modules/message_center
         - modules/daemon
@@ -83,7 +80,6 @@ targets:
         - Middlewares/ST/ARM/DSP/Lib
     excludeList:
       - bsp/adc/bsp_adc.c
-      - modules/ps_handle/ps_handle.c
       - modules/standard_cmd/std_cmd.c
       - modules/unicomm/unicomm.c
     settings:

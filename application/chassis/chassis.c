@@ -1,6 +1,6 @@
 #include "chassis.h"
 #include "robot_def.h"
-#include "message_center.h"
+#include "serial_cmd.h"
 #include "step_motor.h"
 #include <limits.h>
 
@@ -40,7 +40,8 @@ typedef enum
 } ChassisState_e;
 
 static ZDTMotorInstance *wheel_motor[WHEEL_COUNT];
-static Subscriber_t *chassis_sub;
+static uint32_t tx_success, tx_errors, nonzero_tx;
+static bool tx_fault;
 static Chassis_Ctrl_Cmd_s chassis_cmd;
 static ChassisState_e chassis_state;
 static uint32_t state_time_ms;
@@ -134,7 +135,8 @@ static void ChassisInverseKinematics(const Chassis_Ctrl_Cmd_s *cmd,
 
 static void ChassisApplyWheelRefs(const int16_t wheel_ref[WHEEL_COUNT], uint32_t now)
 {
-    bool sync_pending = false;
+    // Direct speed frames do not depend on a subsequent broadcast start.
+    // Keep coordinated position moves separate from the velocity path.
     for (uint8_t i = 0U; i < WHEEL_COUNT; ++i)
     {
         chassis_wheel_target_rpm[i] = wheel_ref[i];
@@ -155,22 +157,48 @@ static void ChassisApplyWheelRefs(const int16_t wheel_ref[WHEEL_COUNT], uint32_t
 
         bool sent;
         if (wheel_ref[i] == 0 && !soft_brake_active)
-            sent = ZDTMotorStop(wheel_motor[i], true);
+            sent = ZDTMotorStop(wheel_motor[i], false);
         else
             sent = ZDTMotorSetSpeed(wheel_motor[i], wheel_ref[i],
-                                    speed_command_acceleration, true);
+                                    speed_command_acceleration, false);
         if (sent)
         {
-            sync_pending = true;
+            ++tx_success;
+            if (wheel_ref[i]) ++nonzero_tx;
             last_wheel_ref[i] = wheel_ref[i];
             last_wheel_command_ms[i] = now;
             if (wheel_ref[i] == 0 && stop_burst_remaining[i] > 0U)
                 --stop_burst_remaining[i];
         }
+        else
+        {
+            ++tx_errors;
+            tx_fault = true;
+            last_wheel_ref[i] = INT16_MIN;
+        }
     }
+}
 
-    if (sync_pending)
-        (void)ZDTMotorSyncStart(wheel_motor[0]);
+void ChassisSetVelocity(float x, float y, float yaw)
+{
+    chassis_cmd = (Chassis_Ctrl_Cmd_s){
+        .chassis_mode = (x || y || yaw) ? CHASSIS_MOVE : CHASSIS_STOP,
+        .vx=x, .vy=y, .wz=yaw
+    };
+    last_cmd_time_ms = HAL_GetTick();
+}
+
+bool ChassisFault(void) { return tx_fault; }
+
+void ChassisDiagnostics(void)
+{
+    HostPrintf("diag ready=%u fault=%u tx=%lu nonzero=%lu errors=%lu",
+               (unsigned)(chassis_state==CHASSIS_RUNNING), (unsigned)tx_fault,
+               (unsigned long)tx_success,(unsigned long)nonzero_tx,(unsigned long)tx_errors);
+    for (unsigned i=0; i<WHEEL_COUNT; ++i)
+        HostPrintf(" w%u=%d/%d/%lu",i+1,(int)chassis_wheel_target_rpm[i],
+                   (int)chassis_wheel_measured_rpm[i],(unsigned long)chassis_wheel_feedback_count[i]);
+    HostWrite("\r\n");
 }
 
 static void ChassisStopAll(uint32_t now)
@@ -183,7 +211,7 @@ bool ChassisStartRelativeWheelMove(
     const int32_t wheel_pulses[CHASSIS_WHEEL_COUNT],
     uint16_t max_rpm, uint8_t acceleration)
 {
-    if (wheel_pulses == NULL || chassis_state != CHASSIS_RUNNING || max_rpm == 0U)
+    if (tx_fault || wheel_pulses == NULL || chassis_state != CHASSIS_RUNNING || max_rpm == 0U)
         return false;
 
     uint32_t max_pulses = 0U;
@@ -214,14 +242,14 @@ bool ChassisStartRelativeWheelMove(
                                  (uint16_t)scaled_rpm, acceleration,
                                  false, true))
         {
-            ChassisStopAll(HAL_GetTick());
+            ChassisCancelPositionMove();
             return false;
         }
     }
 
     if (!ZDTMotorSyncStart(wheel_motor[0]))
     {
-        ChassisStopAll(HAL_GetTick());
+        ChassisCancelPositionMove();
         return false;
     }
     position_move_active = true;
@@ -250,6 +278,7 @@ void ChassisSetSoftBrakeActive(bool active)
 
 void ChassisCancelPositionMove(void)
 {
+    tx_fault = false;
     position_move_active = false;
     for (uint8_t i = 0U; i < WHEEL_COUNT; ++i)
         last_wheel_ref[i] = INT16_MIN;
@@ -282,7 +311,7 @@ void ChassisInit(void)
         stop_burst_remaining[i] = 0U;
     }
 
-    chassis_sub = SubRegister("chassis_cmd", sizeof(Chassis_Ctrl_Cmd_s));
+    tx_fault = false;
     chassis_cmd.chassis_mode = CHASSIS_STOP;
     enable_index = 0U;
     feedback_config_index = 0U;
@@ -309,8 +338,6 @@ void ChassisInit(void)
 void ChassisTask(void)
 {
     uint32_t now = HAL_GetTick();
-    if (SubGetMessage(chassis_sub, &chassis_cmd))
-        last_cmd_time_ms = now;
     ChassisUpdateFeedbackDebug(now);
 
     switch (chassis_state)
@@ -358,7 +385,7 @@ void ChassisTask(void)
     case CHASSIS_RUNNING:
         if (position_move_active)
             break;
-        if (chassis_cmd.chassis_mode == CHASSIS_STOP ||
+        if (tx_fault || chassis_cmd.chassis_mode == CHASSIS_STOP ||
             now - last_cmd_time_ms > CHASSIS_CMD_TIMEOUT_MS)
         {
             ChassisStopAll(now);
@@ -368,6 +395,8 @@ void ChassisTask(void)
             int16_t wheel_ref[WHEEL_COUNT];
             ChassisInverseKinematics(&chassis_cmd, wheel_ref);
             ChassisApplyWheelRefs(wheel_ref, now);
+            if (tx_fault)
+                ChassisStopAll(now);
         }
         break;
     }

@@ -1,202 +1,322 @@
 #include "serial_cmd.h"
-#include "serial_remote.h"
-#include "message_center.h"
-#include "robot_def.h"
-#include "buzzer.h"
+#include "motion.h"
+#include "chassis.h"
+#include "arm_control.h"
 #include "display/tjc_screen.h"
-#include "music/one_last_kiss.h"
+#include "bsp_usart.h"
 #include "usart.h"
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdarg.h>
 
-#define SERIAL_CMD_UART_HANDLE (&huart7)
-#define SERIAL_CMD_STICK_DEADZONE 8
-#define SERIAL_CMD_MAX_TRANSLATION_RPM 300.0f
-#define SERIAL_CMD_MAX_ROTATION_RPM 180.0f
-#define SERIAL_CMD_FORWARD_SIGN 1.0f
-#define SERIAL_CMD_RIGHT_SIGN 1.0f
-#define SERIAL_CMD_CLOCKWISE_SIGN 1.0f
-#define SERIAL_CMD_ARM_YAW_MAX_RAD_S 1.5f
-#define SERIAL_CMD_ARM_YAW_SIGN 1.0f
-#define SERIAL_CMD_BUTTON_A_MASK 0x01U
-#define SERIAL_CMD_BUTTON_B_MASK 0x02U
-#define SERIAL_CMD_BUTTON_Y_MASK 0x10U
+#define HOST_LINE_SIZE 48U
+#define HOST_UART_RX_DMA_SIZE 64U
+#define HOST_UART_FIFO_SIZE 128U
+#define HOST_OUTPUT_BUFFER_SIZE 128U
 
-static const uint8_t screen_text_0[] = {
-    0xB9U, 0xF6U, 0xC4U, 0xBEU, 0xB3U, 0xF5U, 0xBAU, 0xC5U, 0xBBU, 0xFAU,
-}; /* 滚木初号机 (GB2312) */
-static const uint8_t screen_text_1[] = {
-    0xB9U, 0xF6U, 0xC4U, 0xBEU, 0xB9U, 0xF6U, 0xC4U, 0xBEU,
-}; /* 滚木滚木 (GB2312) */
-static const uint8_t screen_text_2[] = {
-    0xBBU, 0xFAU, 0xBBU, 0xFAU,
-}; /* 机机 (GB2312) */
+static char host_line[HOST_LINE_SIZE];
+static uint8_t host_line_length;
+static USARTInstance *host_uart;
+static volatile uint16_t fifo_head;
+static volatile uint16_t fifo_tail;
+static uint8_t fifo[HOST_UART_FIFO_SIZE];
 
-typedef struct
+static volatile bool fifo_overflow;
+static bool invalid;
+
+void HostWrite(const char *text)
 {
-    const uint8_t *data;
-    uint16_t length;
-} ScreenText_s;
-
-static const ScreenText_s screen_texts[] = {
-    {screen_text_0, sizeof(screen_text_0)},
-    {screen_text_1, sizeof(screen_text_1)},
-    {screen_text_2, sizeof(screen_text_2)},
-};
-
-static const SerialRemoteData_s *remote_data;
-static Publisher_t *chassis_cmd_pub;
-static Publisher_t *arm_cmd_pub;
-static Chassis_Ctrl_Cmd_s chassis_cmd;
-static Arm_Ctrl_Cmd_s arm_cmd;
-static uint8_t last_button_a;
-static uint8_t last_button_b;
-static uint8_t last_button_y;
-static uint8_t screen_text_index;
-static uint8_t screen_text_pending;
-
-static void UpdateScreenText(void)
-{
-    if (!screen_text_pending)
-        return;
-
-    const ScreenText_s *text = &screen_texts[screen_text_index];
-    if (TJCScreenSetText("t0", text->data, text->length))
-        screen_text_pending = 0U;
+    if (host_uart != NULL)
+        USARTSend(host_uart, (uint8_t *)text,
+                  (uint16_t)strlen(text), USART_TRANSFER_BLOCKING);
 }
 
-static void DecodeDPad(uint8_t button_1, int8_t *z_direction, int8_t *x_direction)
+void HostPrintf(const char *format, ...)
 {
-    *z_direction = 0;
-    *x_direction = 0;
+    char buffer[HOST_OUTPUT_BUFFER_SIZE];
+    va_list args;
+    va_start(args, format);
+    int length = vsnprintf(buffer, sizeof(buffer), format, args);
+    va_end(args);
+    if (length <= 0)
+        return;
+    if (length >= (int)sizeof(buffer))
+        length = (int)sizeof(buffer) - 1;
+    buffer[length] = '\0';
+    HostWrite(buffer);
+}
 
-    switch (button_1 & 0x0FU)
+static void HostReceive(void)
+{
+    if (host_uart == NULL)
+        return;
+
+    for (uint16_t i = 0U; i < host_uart->recv_data_len; ++i)
     {
-    case 1U: // up
-        *z_direction = 1;
-        break;
-    case 2U: // up-right
-        *z_direction = 1;
-        *x_direction = 1;
-        break;
-    case 3U: // right
-        *x_direction = 1;
-        break;
-    case 4U: // down-right
-        *z_direction = -1;
-        *x_direction = 1;
-        break;
-    case 5U: // down
-        *z_direction = -1;
-        break;
-    case 6U: // down-left
-        *z_direction = -1;
-        *x_direction = -1;
-        break;
-    case 7U: // left
-        *x_direction = -1;
-        break;
-    case 8U: // up-left
-        *z_direction = 1;
-        *x_direction = -1;
-        break;
-    default: // released
-        break;
+        uint16_t next_head =
+            (uint16_t)((fifo_head + 1U) % HOST_UART_FIFO_SIZE);
+        if (next_head == fifo_tail) { fifo_overflow = true; break; }
+        fifo[fifo_head] = host_uart->recv_buff[i];
+        fifo_head = next_head;
     }
 }
 
-static float MapAxis(int8_t axis, float max_output, float direction_sign)
+void HostDecimal(float value)
 {
-    int16_t input = axis;
-    int16_t magnitude = input >= 0 ? input : -input;
-
-    if (magnitude <= SERIAL_CMD_STICK_DEADZONE)
-        return 0.0f;
-
-    float normalized = (float)(magnitude - SERIAL_CMD_STICK_DEADZONE) /
-                       (127.0f - SERIAL_CMD_STICK_DEADZONE);
-    float direction = input >= 0 ? 1.0f : -1.0f;
-    return direction * normalized * max_output * direction_sign;
-}
-
-void SerialCMDInit(void)
-{
-    buzzer_init();
-    TJCScreenInit(&huart6);
-    /* UART7 is now the USB-to-TTL text terminal used by the chassis test. */
-    remote_data = NULL;
-    chassis_cmd_pub = PubRegister("chassis_cmd", sizeof(Chassis_Ctrl_Cmd_s));
-    arm_cmd_pub = PubRegister("arm_cmd", sizeof(Arm_Ctrl_Cmd_s));
-    chassis_cmd.chassis_mode = CHASSIS_STOP;
-    chassis_cmd.vx = 0.0f;
-    chassis_cmd.vy = 0.0f;
-    chassis_cmd.wz = 0.0f;
-    arm_cmd.yaw_velocity = 0.0f;
-    arm_cmd.z_direction = 0;
-    arm_cmd.x_direction = 0;
-    arm_cmd.gripper_closed = 0U;
-    arm_cmd.remote_online = 0U;
-    last_button_a = 0U;
-    last_button_b = 0U;
-    last_button_y = 0U;
-    screen_text_index = 0U;
-    screen_text_pending = 0U;
-}
-
-void SerialCMDTask(void)
-{
-    if (remote_data != NULL && SerialRemoteIsOnline())
+    if (!isfinite(value) || fabsf(value) > 20000000.0f)
     {
-        chassis_cmd.vx = MapAxis(remote_data->left_y, SERIAL_CMD_MAX_TRANSLATION_RPM,
-                                 SERIAL_CMD_FORWARD_SIGN);
-        chassis_cmd.vy = MapAxis(remote_data->left_x, SERIAL_CMD_MAX_TRANSLATION_RPM,
-                                 SERIAL_CMD_RIGHT_SIGN);
-        chassis_cmd.wz = MapAxis(remote_data->right_x, SERIAL_CMD_MAX_ROTATION_RPM,
-                                 SERIAL_CMD_CLOCKWISE_SIGN);
-        arm_cmd.yaw_velocity = MapAxis(remote_data->right_y, SERIAL_CMD_ARM_YAW_MAX_RAD_S,
-                                       SERIAL_CMD_ARM_YAW_SIGN);
-        DecodeDPad(remote_data->button_1, &arm_cmd.z_direction, &arm_cmd.x_direction);
-        uint8_t button_a = (remote_data->button_2 & SERIAL_CMD_BUTTON_A_MASK) != 0U;
-        if (button_a && !last_button_a)
-            arm_cmd.gripper_closed = !arm_cmd.gripper_closed;
-        last_button_a = button_a;
+        HostWrite("invalid");
+        return;
+    }
+    int32_t scaled = (int32_t)roundf(value * 100.0f);
+    if (scaled < 0)
+    {
+        HostWrite("-");
+        scaled = -scaled;
+    }
+    HostPrintf("%d.%02d", (int)(scaled / 100), (int)(scaled % 100));
+}
 
-        uint8_t button_b = (remote_data->button_2 & SERIAL_CMD_BUTTON_B_MASK) != 0U;
-        if (button_b && !last_button_b)
-        {
-            screen_text_index = (uint8_t)((screen_text_index + 1U) %
-                                          (sizeof(screen_texts) / sizeof(screen_texts[0])));
-            screen_text_pending = 1U;
-        }
-        last_button_b = button_b;
+static bool ParseNextNumber(const char **cursor, float *value)
+{
+    const char *text = *cursor;
+    while (*text == ' ') ++text;
+    if (*text == '\0')
+        return false;
 
-        uint8_t button_y = (remote_data->button_2 & SERIAL_CMD_BUTTON_Y_MASK) != 0U;
-        if (button_y && !last_button_y)
+    float sign = 1.0f;
+    if (*text == '+' || *text == '-')
+    {
+        if (*text++ == '-')
+            sign = -1.0f;
+    }
+
+    float result = 0.0f;
+    bool has_digit = false;
+    while (*text >= '0' && *text <= '9')
+    {
+        result = result * 10.0f + (float)(*text++ - '0');
+        has_digit = true;
+    }
+    if (*text == '.')
+    {
+        float place = 0.1f;
+        ++text;
+        while (*text >= '0' && *text <= '9')
         {
-            if (BuzzerIsPlaying())
-                BuzzerStop();
-            else
-                BuzzerPlay(ONE_LAST_KISS_NOTES, ONE_LAST_KISS_NOTE_COUNT, false);
+            result += (float)(*text++ - '0') * place;
+            place *= 0.1f;
+            has_digit = true;
         }
-        last_button_y = button_y;
-        arm_cmd.remote_online = 1U;
+    }
+    if (!has_digit)
+        return false;
+
+    *cursor = text;
+    *value = sign * result;
+    return true;
+}
+
+static const char *ParseArmJog(const char *line)
+{
+    // No decimal points, trailing tokens or partial numbers.
+    bool run = strncmp(line, "arm run ", 8) == 0;
+    const char axis = line[run ? 8 : 4];
+    const char *p = line + (run ? 10 : 6);
+    int sign = 1, pulses = 0;
+    if (*p == '-' || *p == '+') sign = *p++ == '-' ? -1 : 1;
+    if (*p < '0' || *p > '9') return "ERR: expected signed pulses\r\n";
+    while (*p >= '0' && *p <= '9')
+    {
+        pulses = pulses * 10 + (*p++ - '0');
+        if (pulses > 32000) return "ERR: jog too large\r\n";
+    }
+    if (*p) return "ERR: unexpected jog suffix\r\n";
+    return run ? ArmRun(axis, sign * pulses) : ArmJog(axis, sign * pulses);
+}
+
+static void HandleArm(const char *line)
+{
+    const char *reply = "ERR: unknown arm command\r\n";
+    if (strcmp(line, "arm status")==0 || strcmp(line, "arm watch")==0)
+    {
+        if (strcmp(line, "arm watch")==0) ArmWatch();
+        HostPrintf("yaw zero=%u active=%u actual=",arm_yaw_zero_valid,arm_yaw_angle_active);
+        HostDecimal(arm_yaw_angle_deg);
+        HostWrite(" target=");
+        HostDecimal(arm_yaw_target_deg);
+        ArmStatus arm;
+        ArmGetStatus(&arm);
+        HostPrintf(" deg settled=%u x=%ld x_ok=%u z=%ld z_ok=%u grip_cmd=%s jog=%c:%s\r\n",
+                   (unsigned)arm.yaw_reached,(long)arm.x,(unsigned)arm.x_valid,
+                   (long)arm.z,(unsigned)arm.z_valid,arm.grip_closed ? "close":"open",arm.moving,arm.result);
+        return;
+    }
+    if (!strcmp(line,"arm stop")) reply = ArmStopAll();
+    else if (!strcmp(line,"arm zero")) reply = ArmYawZero();
+    else if (MotionBusy()) reply = "ERR: chassis moving\r\n";
+    else if (!strcmp(line,"arm grip open")) reply = ArmGrip(false);
+    else if (!strcmp(line,"arm grip close")) reply = ArmGrip(true);
+    else if (!strncmp(line,"arm run x ",10) || !strncmp(line,"arm run z ",10) ||
+             !strncmp(line,"arm x ",6) || !strncmp(line,"arm z ",6))
+        reply = ParseArmJog(line);
+    else
+    {
+        bool rotate = !strncmp(line,"arm rotate ",11);
+        bool jog = !strncmp(line,"arm dyaw ",9);
+        if (rotate || jog || !strncmp(line,"arm yaw ",8))
+        {
+            const char *p = line + (rotate ? 11 : jog ? 9 : 8);
+            float deg;
+            if (ParseNextNumber(&p,&deg) && !*p)
+                reply = rotate ? ArmRotate(deg) : jog ? ArmYawJog(deg) : ArmYawTarget(deg);
+        }
+    }
+    HostWrite(reply);
+}
+
+static bool ValidCode(const char *s)
+{
+    size_t len = strlen(s);
+    if (len != 7 && len != 15) return false;
+    unsigned first = 0;
+    for (size_t i = 0; i<len; i+=4)
+    {
+        if (i && s[i-1]!='+') return false;
+        unsigned mask = 0;
+        for (unsigned j = 0; j<3; ++j)
+        {
+            char digit = s[i+j];
+            if (digit < '1' || digit > (i%8 ? '3':'6')) return false;
+            unsigned bit = 1U << (digit-'1');
+            if (mask & bit) return false;
+            mask |= bit;
+        }
+        if (!i) first = mask;
+        if (i==8 && first!=mask) return false;
+    }
+    return true;
+}
+
+static void HandleLine(char *line)
+{
+    while (*line==' ') ++line;
+    size_t len = strlen(line);
+    while (len && line[len-1]==' ') line[--len] = 0;
+    for (size_t i=0;i<len;i++)
+        if (line[i]>='A' && line[i]<='Z') line[i]+='a'-'A';
+    if (!strcmp(line,"stop"))
+    {
+        const char *arm = ArmStopAll();
+        MotionStop();
+        HostWrite(!strncmp(arm,"ERR:",4) ? arm : "stop accepted\r\n");
+    }
+    else if (!strcmp(line,"status")) MotionStatus();
+    else if (!strcmp(line,"diag")) ChassisDiagnostics();
+    else if (!strcmp(line,"help"))
+        HostWrite("move <x_cm> <y_cm> | turn <deg> | wheels <turns> | speed <rpm> | stop | status | diag | imu [on|off] | display <code> | arm zero | arm yaw <deg> | arm dyaw <deg> | arm rotate <deg> | arm status | arm watch | arm stop | arm x <pulses> | arm z <pulses> | arm run x|z <pulses> | arm grip open|close\r\n");
+    else if (!strncmp(line,"arm ",4)) HandleArm(line);
+    else if (ArmJogBusy() || MotionBusy()) HostWrite("ERR: motion busy\r\n");
+    else if (!strcmp(line,"imu") || !strcmp(line,"imu on") || !strcmp(line,"imu off"))
+        MotionImu(line[3] ? (line[5]=='n' ? 1:0) : -1);
+    else if (!strncmp(line,"display ",8))
+    {
+        const char *code = line+8;
+        HostWrite(ValidCode(code) && TJCScreenSetText("t0",(const uint8_t *)code,strlen(code)) ?
+                  "display sent\r\n":"ERR: display code or transmit\r\n");
     }
     else
     {
-        chassis_cmd.vx = 0.0f;
-        chassis_cmd.vy = 0.0f;
-        chassis_cmd.wz = 0.0f;
-        arm_cmd.yaw_velocity = 0.0f;
-        arm_cmd.z_direction = 0;
-        arm_cmd.x_direction = 0;
-        arm_cmd.remote_online = 0U;
-        last_button_a = 0U;
-        last_button_b = 0U;
-        last_button_y = 0U;
+        const char *cursor = strchr(line,' ');
+        float a,b;
+        if (!cursor || !ParseNextNumber(&cursor,&a)) goto invalid;
+        if (!strncmp(line,"move ",5))
+        {
+            if (*cursor!=' ' || !ParseNextNumber(&cursor,&b) || *cursor) goto invalid;
+            MotionMove(a,b);
+        }
+        else if (*cursor) goto invalid;
+        else if (!strncmp(line,"turn ",5)) MotionTurn(a);
+        else if (!strncmp(line,"wheels ",7)) MotionWheels(a);
+        else if (!strncmp(line,"speed ",6)) MotionSpeed(a);
+        else goto invalid;
     }
-    chassis_cmd.chassis_mode =
-        (chassis_cmd.vx == 0.0f && chassis_cmd.vy == 0.0f && chassis_cmd.wz == 0.0f) ?
-        CHASSIS_STOP : CHASSIS_MOVE;
-    PubPushMessage(chassis_cmd_pub, &chassis_cmd);
-    PubPushMessage(arm_cmd_pub, &arm_cmd);
-    BuzzerTask();
-    UpdateScreenText();
+    return;
+invalid:
+    HostWrite("ERR: invalid command or arguments\r\n");
+}
+
+static void AcceptTerminalCharacter(char character)
+{
+    if (invalid)
+    {
+        if (character == '\r' || character == '\n')
+        {
+            invalid = false;
+            host_line_length = 0;
+            HostWrite("ERR: invalid input line\r\n");
+        }
+        return;
+    }
+    if (character == '\r' || character == '\n')
+    {
+        if (host_line_length > 0U)
+        {
+            host_line[host_line_length] = '\0';
+            HandleLine(host_line);
+            host_line_length = 0U;
+        }
+    }
+    else if ((character == '\b' || character == 0x7FU) && host_line_length > 0U)
+        --host_line_length;
+    else if (character >= ' ' && character <= '~' &&
+             host_line_length < HOST_LINE_SIZE - 1U)
+        host_line[host_line_length++] = character;
+    else invalid = true;
+}
+
+void HostTask(void)
+{
+    char character;
+    if (fifo_overflow || (host_uart && host_uart->rx_restart_pending))
+    {
+        fifo_tail = fifo_head;
+        fifo_overflow = false;
+        invalid = true;
+        ArmStopAll();
+        MotionStop();
+        HostWrite("ERR: serial receive fault, stopped\r\n");
+    }
+    unsigned remaining = HOST_UART_FIFO_SIZE;
+    while (remaining-- && fifo_tail != fifo_head && !fifo_overflow)
+    {
+        character = (char)fifo[fifo_tail];
+        fifo_tail =
+            (uint16_t)((fifo_tail + 1U) % HOST_UART_FIFO_SIZE);
+        AcceptTerminalCharacter(character);
+        if (character=='\n' || character=='\r')
+        {
+            if (fifo_tail!=fifo_head && character=='\r' && fifo[fifo_tail]=='\n')
+                fifo_tail = (uint16_t)((fifo_tail+1U)%HOST_UART_FIFO_SIZE);
+            break;
+        }
+    }
+
+    if (host_uart != NULL && host_uart->rx_restart_pending)
+        USARTRestartReceive(host_uart);
+}
+
+void HostInit(void)
+{
+    TJCScreenInit(&huart6);
+    fifo_head = 0U;
+    fifo_tail = 0U;
+    USART_Init_Config_s terminal_uart_config = {
+        .recv_buff_size = HOST_UART_RX_DMA_SIZE,
+        .usart_handle = &huart7,
+        .module_callback = HostReceive,
+    };
+    host_uart = USARTRegister(&terminal_uart_config);
+    HostWrite("A-board host control ready. Type help.\r\n");
 }

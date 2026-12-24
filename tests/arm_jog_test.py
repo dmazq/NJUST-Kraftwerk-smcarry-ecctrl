@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 
 root = Path(__file__).resolve().parents[1]
 arm = (root/'application/arm/arm_control.c').read_text(encoding='utf8')
-term = (root/'application/test/chassis_distance_test.c').read_text(encoding='utf8')
+term = (root/'application/cmd/serial_cmd.c').read_text(encoding='utf8')
 code = r'''
 #include <assert.h>
 #include <stdio.h>
@@ -18,7 +18,7 @@ typedef struct {
     bool reverse;
     int default_acceleration;
 } ZDTMotorInstance;
-static struct { bool remote_online; float yaw_velocity; } arm_cmd;
+
 static int last_gripper_closed, gripper_servo, stops, commands, angle;
 static bool ready = true, yaw_reached, tx_ok = true;
 static uint32_t now, yaw_move_started_ms;
@@ -44,8 +44,8 @@ volatile float arm_yaw_angle_deg,arm_yaw_target_deg;
 #define ARM_GRIPPER_CLOSED_ANGLE_DEG 80
 '''
 code += arm[arm.index('// UART commands'):arm.index('void ArmYawStop(void)')]
-code += arm[arm.index('const char *ArmYawJog'):arm.index('static float LimitYawVelocity')]
-code += term[term.index('static const char *ParseArmJog'):term.index('static void HandleRTTCommand')]
+code += arm[arm.index('static const char *RelativeYaw'):arm.index('void ArmControlInit')]
+code += term[term.index('static const char *ParseArmJog'):term.index('static void HandleArm')]
 code += r'''
 static void feedback(int x,int z,uint32_t time){
     now=time;
@@ -70,8 +70,8 @@ int main(void){
     ERROR(ArmJog('z',20)); ERROR(ArmGrip(true));
     feedback(1024,0,100);feedback(1024,0,201);
     assert(!ArmJogBusy() && !strcmp(jog_state,"reached"));
-    ArmGrip(true);assert(angle==80 && serial_closed);
-    ArmGrip(false);assert(angle==125 && !serial_closed);
+    ArmGrip(true);assert(angle==80 && last_gripper_closed);
+    ArmGrip(false);assert(angle==125 && !last_gripper_closed);
     ParseArmJog("arm z +100");feedback(1024,1000,230);
     assert(!ArmJogBusy() && stops==1 && !strcmp(jog_state,"travel_fault"));
     ArmJog('x',10);now=420;PollAxes(now);
@@ -87,6 +87,24 @@ int main(void){
     ERROR(ArmYawJog(-1)); ArmStopAll();
     arm_yaw_angle_deg=356.5f;ERROR(ArmYawJog(1));
     arm_yaw_angle_deg=-3.3f;ERROR(ArmYawJog(-1));
+    arm_yaw_angle_deg=176.6f;
+    ERROR(ArmRotate(181));
+    ArmRotate(-120);assert(watched_yaw && yaw_timeout_ms>15000);ArmStopAll();
+    feedback(0,0,2000);
+    int before=commands;
+    ERROR(ParseArmJog("arm run x 32001"));
+    assert(!strcmp(ParseArmJog("arm run x 16000"),"arm run accepted\r\n"));
+    assert(commands==before+1 && jog_delta==-327680 && jog_timeout_ms>10000);
+    for (int i=1;i<=100;i++){
+        ArmWatch();feedback(-327680*i/100,0,2000+i*100);
+        assert(moving && commands==before+1);
+    }
+    feedback(-327680,0,12101);assert(!moving && !strcmp(jog_state,"reached"));
+    ArmRun('z',-16000);assert(jog_delta==327680);
+    feedback(-327680,2,12800);assert(!moving && !strcmp(jog_state,"aborted"));
+    ArmRun('x',16000);
+    for(int i=0;i<10;i++){ArmWatch();feedback(-327680,2,12900+i*100);}
+    assert(!moving && !strcmp(jog_state,"stalled"));
     ready=false;ERROR(ArmGrip(true));ERROR(ArmJog('x',10));
     puts("arm jog simulated tests passed");
 }
